@@ -50,6 +50,31 @@ resolve their project with `scripts/drc_project.py` and pass it to
 `drc.yml` takes `script_ref` (default `main`) to download that script from
 another ref of this repo.
 
+The project fixes the deck; the flavour within the deck (for example a metal
+stack or a C/O-band variant) is chosen on every run. Set it in the repo's
+`pyproject.toml` (or `GFP_DRC_PROCESS`), the setting gfp itself reads:
+
+```toml
+[tool.gdsfactoryplus.drc]
+process = "flavour_a"  # one of the flavours the project's deck offers
+```
+
+`[tool.gdsfactoryplus.drc] pdk` no longer selects anything in gfp 2.x; the
+project does. Before DRC, `drc_project.py --process` reads the deck's flavours
+from the DRC service and checks the setting:
+
+| Deck | `process` set | Result |
+|---|---|---|
+| several flavours, no default | no | error: the deck rejects the run |
+| several flavours, with a default | no | warning: the default flavour is checked |
+| any | not offered by the deck | error |
+| no flavours | yes | error: remove the setting |
+
+Both workflows pass the checked value as `gfp check drc --process`, and the
+PR base comparison reuses the head's value, so the delta compares one flavour.
+The job summary names the deck and flavour that ran. If the DRC service cannot
+be reached, the setting is passed unchecked with a warning.
+
 On a pull request the job runs that check twice: once on the head, then again
 on the base revision. It comments the difference in violation count, by
 category, and uploads the base report as `drc-base-comparison`. The comparison
