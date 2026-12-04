@@ -72,16 +72,25 @@ jobs:
         shell: bash
         run: |
           # all_cells gets its own project so it never shares a deck with sample-project DRC.
-          slug=$(uv run python drc_project.py --slug "ci-${GITHUB_REPOSITORY#*/}-all-cells")
+          # One call prints "<slug><TAB><process>": the project, and the deck's
+          # flavour from [tool.gdsfactoryplus.drc] process, checked against the
+          # flavours the project's deck offers (empty: deck default).
+          out=$(uv run python drc_project.py --slug "ci-${GITHUB_REPOSITORY#*/}-all-cells" --process)
+          slug=${out%%$'\t'*}
+          process=""
+          if [[ "$out" == *$'\t'* ]]; then process=${out#*$'\t'}; fi
           echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          echo "process=$process" >> "$GITHUB_OUTPUT"
       - name: Run DRC
         shell: bash
         env:
           DRC_PROJECT: ${{ steps.drc-project.outputs.slug }}
+          DRC_PROCESS: ${{ steps.drc-project.outputs.process }}
         run: |
           mkdir -p build/lyrdb
           project=()
           if [ -n "$DRC_PROJECT" ]; then project=(--project "$DRC_PROJECT"); fi
+          if [ -n "$DRC_PROCESS" ]; then project+=(--process "$DRC_PROCESS"); fi
           set +e
           uv run gfp check drc build/gds/all_cells.gds "${project[@]}" --outpath build/lyrdb/all_cells.lyrdb 2>&1 | tee build/drc.log
           statuses=("${PIPESTATUS[@]}")
@@ -116,6 +125,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DRC_PROJECT: ${{ steps.drc-project.outputs.slug }}
+          # The base runs with the head's process, so the delta compares one flavour.
+          DRC_PROCESS: ${{ steps.drc-project.outputs.process }}
         run: |
           set -euo pipefail
           head_dir="$RUNNER_TEMP/drc-head"
@@ -172,6 +183,7 @@ jobs:
             mkdir -p build/lyrdb
             project=()
             if [ -n "${DRC_PROJECT:-}" ]; then project=(--project "$DRC_PROJECT"); fi
+            if [ -n "${DRC_PROCESS:-}" ]; then project+=(--process "$DRC_PROCESS"); fi
             uv run gfp check drc build/gds/all_cells.gds "${project[@]}" \
               --outpath build/lyrdb/all_cells.lyrdb 2>&1 | tee build/drc.log
             drc_status=${PIPESTATUS[0]}
