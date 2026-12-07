@@ -158,6 +158,11 @@ outcomes emit project/step warnings and appear with `(not blocking)` in the
 summary. DRC never fails the job or withholds passed-test evidence: a sample
 that passes all non-DRC checks on the released PDK is eligible for upload.
 
+In both modes, each sample's committed `pyproject.toml` must allow a range of
+GDSFactory+ versions or declare the package bare. An exact pin or direct
+reference fails the sample check. Use the workflow input `gfp_version` to test
+one SDK version. Samples may pin their PDK distribution and commit `uv.lock`.
+
 Packages are committed `git archive` ZIPs, tested after extraction outside the
 checkout. The portal receives those exact ZIP bytes: nothing is stripped,
 including committed `build/`. Each project has its own job and summary of required
@@ -194,7 +199,9 @@ as `<package>/data/references/`) and `.git` metadata. Empty wheel directories
 and unreadable wheels also fail. Hatch `force-include`, `sources`,
 `shared-data`, `shared-scripts`, and `extra-metadata` mappings cannot copy or
 rename reference directories into wheels, even under a different destination
-name. The list form of `sources` is checked too.
+name. The list form of `sources` is checked too. The wheel check also rejects exact
+`gdsfactoryplus` pins and direct references in the root `pyproject.toml` and
+the wheel's `Requires-Dist` metadata.
 
 Keep vendor reference fixtures outside the distributed package and exclude
 them from builds. When files are needed at runtime, move the required files
