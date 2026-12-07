@@ -96,10 +96,18 @@ jobs:
         env:
           SCRIPT_REF: ${{ inputs.script_ref }}
         run: |
-          for script in sample_project_ci.py build_cell.py build_schematics.py drc_project.py; do
+          for script in sample_project_ci.py check_gdsfactoryplus_dependencies.py build_cell.py build_schematics.py drc_project.py; do
             curl -fsSL "https://raw.githubusercontent.com/doplaydo/pdk-ci-workflow-public/$SCRIPT_REF/scripts/$script" \
               -o "$RUNNER_TEMP/$script"
           done
+
+      - id: gfp-dependencies
+        name: Check committed gdsfactoryplus requirements
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}
+        run: >-
+          uv run --no-project --python 3.12 python "$RUNNER_TEMP/check_gdsfactoryplus_dependencies.py"
+          project/pyproject.toml
 
       - id: editable
         name: Prepare variant and replace editable distribution source
@@ -258,9 +266,15 @@ jobs:
           if [ "$DRC_PROJECT_PER_PDK" = "true" ]; then
             slug="$slug-$(printf '%s' "$dist" | tr -c 'a-z0-9-' '-')"
           fi
-          slug=$(uv run --no-sync python "$RUNNER_TEMP/drc_project.py" --slug "$slug" --distribution "$dist")
+          # "<slug><TAB><process>": the deck's flavour comes from the project's
+          # [tool.gdsfactoryplus.drc] process (empty: deck default).
+          out=$(uv run --no-sync python "$RUNNER_TEMP/drc_project.py" --slug "$slug" --distribution "$dist" --process)
+          slug=${out%%$'\t'*}
+          process=""
+          if [[ "$out" == *$'\t'* ]]; then process=${out#*$'\t'}; fi
           project=()
           if [ -n "$slug" ]; then project=(--project "$slug"); fi
+          if [ -n "$process" ]; then project+=(--process "$process"); fi
           max_attempts=3
           attempt=1
           drc_exit=1
@@ -358,7 +372,7 @@ jobs:
               def gfp_test_skips(output):
                   return []
           steps = json.loads(os.environ['STEPS'])
-          required = ['download', 'extract', 'uv', 'scripts', 'constraint', 'configure', 'system',
+          required = ['download', 'extract', 'uv', 'scripts', 'gfp-dependencies', 'constraint', 'configure', 'system',
                       'install-minimal', 'test-minimal', 'install-all', 'installed-version',
                       'test-all', 'schematics', 'notebook-tools', 'notebooks']
           if os.environ['PDK_SOURCE'] == 'editable':
