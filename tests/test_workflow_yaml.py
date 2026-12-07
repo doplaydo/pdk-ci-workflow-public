@@ -550,6 +550,58 @@ def test_sample_project_suite_install_modes_and_runtime_pins() -> None:
             assert "/$SCRIPT_REF/scripts/$script" in resolved
 
 
+@pytest.mark.parametrize(
+    ("requirement", "exit_code"),
+    [
+        ("gdsfactoryplus==2.2.502", 1),
+        ("gdsfactoryplus @ https://example.com/gfp.whl", 1),
+        ("gdsfactoryplus>=2.2,<3", 0),
+        ("gdsfactoryplus", 0),
+    ],
+)
+def test_sample_project_checks_shipped_requirements_before_ci_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, exit_code: int
+) -> None:
+    import shutil
+
+    workflow = _load_yaml(WORKFLOWS_DIR / "sample-project-test.yml")
+    steps = {
+        step["id"]: step for step in workflow["jobs"]["test"]["steps"] if "id" in step
+    }
+    check = steps["gfp-dependencies"]
+    position = list(steps).index
+    assert position("extract") < position("scripts") < position("gfp-dependencies")
+    assert position("gfp-dependencies") < min(
+        position("editable"), position("constraint")
+    )
+    assert "if" not in check
+    assert "'gfp-dependencies'" in steps["result"]["run"]
+    assert check["working-directory"] == "${{ runner.temp }}"
+
+    helper = "check_gdsfactoryplus_dependencies.py"
+    assert helper in steps["scripts"]["run"]
+    shutil.copy(REPO_ROOT / "scripts" / helper, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        f'[project]\ndependencies = ["acme==1.0", "{requirement}"]\n'
+    )
+    (project / "uv.lock").write_text(
+        '[[package]]\nname = "gdsfactoryplus"\nversion = "2.2.502"\n'
+    )
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    result = subprocess.run(
+        ["bash", "-ec", check["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == exit_code, result.stderr
+    if exit_code:
+        assert "project.dependencies: gdsfactoryplus must be unpinned" in result.stderr
+
+
 def test_sample_project_suite_prepares_variant_and_replaces_its_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -618,11 +670,10 @@ def test_sample_project_secrets_match_contract(keep: str) -> None:
         secrets = data[True]["workflow_call"]["secrets"]
         expected = {"GFP_API_KEY": {"required": False}}
         if private:
-            expected["PDK_CI_WORKFLOW_TOKEN"] = {
-                "required": filename == "sample-project-test.yml"
-            }
+            expected["PDK_CI_WORKFLOW_TOKEN"] = {"required": False}
             if filename == "sample-projects.yml":
                 expected["GSP_SYNC_TOKEN"] = {"required": False}
+            expected["GH_APP_PDK_WORKFLOW_PRIVATE_KEY"] = {"required": False}
         assert secrets == expected
     for mode, job_id in [
         ("editable", "test-sample-projects"),
@@ -637,6 +688,9 @@ def test_sample_project_secrets_match_contract(keep: str) -> None:
         expected = {"GFP_API_KEY": "${{ secrets.GFP_API_KEY }}"}
         if private:
             expected["PDK_CI_WORKFLOW_TOKEN"] = "${{ secrets.PDK_CI_WORKFLOW_TOKEN }}"
+            expected["GH_APP_PDK_WORKFLOW_PRIVATE_KEY"] = (
+                "${{ secrets.GH_APP_PDK_WORKFLOW_PRIVATE_KEY }}"
+            )
             if mode == "released":
                 expected["GSP_SYNC_TOKEN"] = "${{ secrets.PDK_CI_WORKFLOW_TOKEN }}"
         assert job["secrets"] == expected
