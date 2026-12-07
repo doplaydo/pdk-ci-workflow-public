@@ -17,3 +17,7 @@ variable (`true` enables enforcement).
 (default: `wheelhouse`) and the caller's `pyproject.toml`. Routine Test code CI
 and release builds both use it to reject reference fixtures and Git metadata.
 Required runtime files must live in ordinary directories under the PDK package.
+The check also rejects exact `gdsfactoryplus` pins and direct references in
+`pyproject.toml` and wheel metadata, including Git, URL, and path overrides in
+uv sources. Bare requirements, compatibility ranges, package index selection,
+and resolved lockfile versions are allowed.
