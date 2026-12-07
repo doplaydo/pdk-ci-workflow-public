@@ -25,6 +25,8 @@ on:
         required: false
       PDK_CI_WORKFLOW_TOKEN:
         required: false
+      GH_APP_PDK_WORKFLOW_PRIVATE_KEY:
+        required: false
 
 env:
   GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
@@ -89,11 +91,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
+      # Installation token of the PDK Workflow GitHub App. Callers without
+      # the app (or its key) fall back to PDK_CI_WORKFLOW_TOKEN below.
+      - name: Mint PDK Workflow app token
+        id: app-token
+        if: ${{ vars.GH_APP_PDK_WORKFLOW_APP_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
+        with:
+          app-id: ${{ vars.GH_APP_PDK_WORKFLOW_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PDK_WORKFLOW_PRIVATE_KEY }}
+          owner: doplaydo
+          permission-contents: read
       - name: Install dependencies
         env:
-          GH_TOKEN: ${{ secrets.PDK_CI_WORKFLOW_TOKEN || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.PDK_CI_WORKFLOW_TOKEN || github.token }}
         run: |
           sudo apt-get update
           ${{ fromJSON(steps.config.outputs.json).pdf_install_command }}

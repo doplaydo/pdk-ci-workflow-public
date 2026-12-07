@@ -1,21 +1,21 @@
-"""Regression tests for reference fixtures found in released PDK wheels."""
+"""Regression tests for the shared PDK wheel checks."""
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
+import sys
 import zipfile
 from pathlib import Path
 
 import pytest
 import yaml
+
 from hooks._utils import apply_sync_markers
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "check_wheel_contents.py"
-spec = importlib.util.spec_from_file_location("check_wheel_contents", SCRIPT)
-assert spec and spec.loader
-checker = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(checker)
+sys.path.insert(0, str(ROOT / "scripts"))
+
+checker = importlib.import_module("check_wheel_contents")
 
 
 def build_wheel(directory: Path, paths: list[str], name: str = "pdk.whl") -> Path:
@@ -126,6 +126,105 @@ def test_allows_runtime_force_include(tmp_path: Path) -> None:
     )
     wheel = build_wheel(tmp_path, ["pdk/gds/cell.gds"])
     assert checker.main(["--pyproject", str(config), str(wheel)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("section", "key"),
+    [
+        ("build-system", "requires"),
+        ("project", "dependencies"),
+        ("project.optional-dependencies", "docs"),
+        ("dependency-groups", "dev"),
+        ("tool.uv", "build-constraint-dependencies"),
+        ("tool.uv", "constraint-dependencies"),
+        ("tool.uv", "override-dependencies"),
+        ("tool.uv", "dev-dependencies"),
+    ],
+)
+def test_rejects_gdsfactoryplus_pin_in_pyproject(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str, key: str
+) -> None:
+    config = tmp_path / "pyproject.toml"
+    config.write_text(f'[{section}]\n{key} = ["gdsfactoryplus==2.2.502"]\n')
+    wheel = build_wheel(tmp_path, ["pdk/gds/cell.gds"])
+
+    assert checker.main(["--pyproject", str(config), str(wheel)]) == 1
+    assert (
+        f"{section}.{key}: gdsfactoryplus must be unpinned" in capsys.readouterr().err
+    )
+
+
+def test_allows_compatible_declarations_and_resolved_lockfile(tmp_path: Path) -> None:
+    config = tmp_path / "pyproject.toml"
+    config.write_text(
+        '[project]\ndependencies = ["gdsfactoryplus>=2.2,<2.4"]\n'
+        '[dependency-groups]\nbase = ["gdsfactoryplus"]\n'
+        'dev = [{include-group = "base"}, "gdsfactory==9.51.0"]\n'
+    )
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nname = "gdsfactoryplus"\nversion = "2.2.502"\n'
+    )
+    wheel = build_wheel(tmp_path, ["pdk/gds/cell.gds"])
+
+    assert checker.main(["--pyproject", str(config), str(wheel)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "exit_code"),
+    [
+        ('{git = "https://example.com/gfp", rev = "abc123"}', 1),
+        ('{url = "https://example.com/gfp.whl"}', 1),
+        ('{path = "../gdsfactoryplus"}', 1),
+        (
+            '[{git = "https://example.com/gfp", marker = "sys_platform == \'linux\'"}]',
+            1,
+        ),
+        ('{index = "sdk"}', 0),
+        ("{workspace = true}", 0),
+    ],
+)
+def test_checks_uv_source_overrides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str, exit_code: int
+) -> None:
+    config = tmp_path / "pyproject.toml"
+    config.write_text(
+        '[project]\ndependencies = ["gdsfactoryplus"]\n'
+        f"[tool.uv.sources]\nGdsFactoryPlus = {source}\n"
+        'gdsfactory = {path = "../gdsfactory"}\n'
+    )
+    wheel = build_wheel(tmp_path, ["pdk/gds/cell.gds"])
+
+    assert checker.main(["--pyproject", str(config), str(wheel)]) == exit_code
+    if exit_code:
+        assert "tool.uv.sources.GdsFactoryPlus:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("requirement", "exit_code"),
+    [
+        ("gdsfactoryplus==2.2.502", 1),
+        ("GdsFactoryPlus[extra] (>=2, ==2.2.502); python_version == '3.12'", 1),
+        ("gdsfactoryplus===2.2.502", 1),
+        ("gdsfactoryplus @ https://example.com/gfp.whl", 1),
+        ("gdsfactoryplus", 0),
+        ("gdsfactoryplus>=2.2,<2.4; python_version == '3.12'", 0),
+        ("gdsfactoryplus==2.2.*", 0),
+        ("gdsfactoryplus!=2.2.502", 0),
+        ("gdsfactoryplus-addon==2.2.502", 0),
+    ],
+)
+def test_checks_gdsfactoryplus_requirement_in_built_metadata(
+    tmp_path: Path, requirement: str, exit_code: int
+) -> None:
+    wheel = tmp_path / "pdk.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(
+            "pdk-1.0.dist-info/METADATA",
+            "Metadata-Version: 2.4\nRequires-Dist: gdsfactory==9.51.0\n"
+            f"Requires-Dist: {requirement}\n",
+        )
+
+    assert checker.main([str(wheel)]) == exit_code
 
 
 def test_invalid_config_fails(tmp_path: Path) -> None:
