@@ -1,5 +1,5 @@
 name: Check wheel contents
-description: Reject reference fixtures and Git metadata before distributing PDK wheels
+description: Validate PDK wheel contents and dependency declarations
 inputs:
   wheel-directory:
     description: Directory containing the built wheels
@@ -12,7 +12,7 @@ runs:
       uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
       with:
         python-version: '3.12'
-    - name: Validate wheel contents and reference build mappings
+    - name: Validate wheel contents, build mappings, and dependencies
       shell: bash
       env:
         WHEEL_DIRECTORY: ${{ inputs.wheel-directory }}
