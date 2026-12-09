@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_model_metadata.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "model_regression.yml"
 ACTION = ROOT / "actions" / "check_model_metadata" / "action.yml"
-CALLER = ROOT / "templates" / ".github" / "workflows" / "model_regression.yml"
+CALLER = ROOT / "templates" / ".github" / "workflows" / "test_code.yml"
 
 
 def run_checker(tmp_path, *arguments, enforce=False):
@@ -193,7 +193,7 @@ def test_canonical_caller_preserves_repository_enforcement_option():
     # Read the file as checked out: the public mirror only ever has the
     # already-resolved public view, so a private view can't be rebuilt there.
     workflow = yaml.safe_load(CALLER.read_text())
-    job = workflow["jobs"]["model-regression"]
+    job = workflow["jobs"]["model-checks"]
     assert job["with"]["enforce-model-metadata"] == (
         "${{ vars.ENFORCE_MODEL_METADATA == 'true' }}"
     )

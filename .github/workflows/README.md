@@ -21,9 +21,10 @@ The docs workflow accepts an optional `runner` input, defaulting to `ubuntu-late
 | `code-security.yml` | semgrep, trivy | — | Semgrep (`p/ci`, `p/secrets`) and Trivy (vuln, misconfig, secret; HIGH/CRITICAL with a fix available) filesystem scans with public tooling and read-only access. Findings fail the job and are published to the job summary and as artifacts. To accept a finding, use repo-local suppression: `.trivyignore` (CVE IDs), `.semgrepignore` (paths), or inline `# nosemgrep: <rule-id>` |
 | `issue.yml` | add-label | `GITHUB_TOKEN` | Auto-labels issues with the `pdk` tag plus a per-repository `pdk:<repo-name>` tag |
 | `test_coverage.yml` | coverage | none (the Test code template grants `contents: read`) | The required `coverage / coverage` check. Called by the Test code template as `coverage` (`needs: test`, `if: !cancelled()`), it downloads the `coverage-xml` artifact test_code uploaded in the same run and fails if the tests failed or the report is missing or invalid. A legacy `workflow_run` wrapper (needs `actions: read`, `statuses: write`) still gets the old commit-status report until `check-template-drift` deletes it |
-| `model_coverage.yml` | model-coverage | `GFP_API_KEY` | PDK model-to-cell coverage check |
-| `model_regression.yml` | model-regression | `GFP_API_KEY` | Model regression tests plus JAX and metadata audits; strict metadata enforcement is opt-in via `enforce-model-metadata` |
-| `update_badges.yml` | badges | `GFP_API_KEY`, `GITHUB_TOKEN` (`actions: read`, `contents: write`) | Generate coverage, model, issue, and PR badges. Coverage comes from the `coverage-xml` artifact of a Test code run: the triggering run on `workflow_run` (successful pushes to `main` only), the latest successful `main` push run on schedule/dispatch. With no artifact the existing `coverage.svg` is kept |
+| `model_coverage.yml` | model-coverage | `GFP_API_KEY` | Reports model registrations, with no minimum threshold; publishes the counts as `model-coverage` for the badges workflow |
+| `model_regression.yml` | model-regression | `GFP_API_KEY` | JAX and metadata audits; strict metadata enforcement is opt-in via `enforce-model-metadata`. Called by the Test code template as `model-checks`, in parallel with test_code |
+| `model_test_results.yml` | model-regression | none (the Test code template grants `contents: read`) | The required `model-regression / model-regression` check. Called by the Test code template as `model-regression` (`needs: [test, model-checks]`, `if: !cancelled()`). test_code's `make test` records every test `-k model` selects, across all pytest runs in the Makefile, and uploads `model-test-results`; this job fails on a failed model test, a collection error, a missing record, or a failed `model-checks`, and passes when there are no model tests. When `make test` fails on other tests first, later model tests may not run; the job then warns instead of failing |
+| `update_badges.yml` | badges | `GITHUB_TOKEN` (`actions: read`, `contents: write`) | Generate coverage, model, cell count, issue, and PR badges without installing the PDK. Line and model coverage come from successful `main` workflow artifacts for the exact commit. `cells.svg` counts all registered PDK cells, including cells excluded from the model coverage denominator. If the model report isn't ready when Test code finishes, the previous badge can remain until the nightly retry or a manual dispatch on `main` |
 | `build-pdf.yml` | build-pdf | `GFP_API_KEY`, `SIMCLOUD_APIKEY` | Build PDF docs on demand; uploads artifact and optionally attaches to a release |
 
 ## Sample-project contract
@@ -50,13 +51,45 @@ resolve their project with `scripts/drc_project.py` and pass it to
 `drc.yml` takes `script_ref` (default `main`) to download that script from
 another ref of this repo.
 
+The project fixes the deck; the flavour within the deck (for example a metal
+stack or a C/O-band variant) is chosen on every run. Set it in the repo's
+`pyproject.toml` (or `GFP_DRC_PROCESS`), the setting gfp itself reads:
+
+```toml
+[tool.gdsfactoryplus.drc]
+process = "flavour_a"  # one of the flavours the project's deck offers
+```
+
+`[tool.gdsfactoryplus.drc] pdk` no longer selects anything in gfp 2.x; the
+project does. Before DRC, `drc_project.py --process` reads the deck's flavours
+from the DRC service and checks the setting:
+
+| Deck | `process` set | Result |
+|---|---|---|
+| several flavours, no default | no | error: the deck rejects the run |
+| several flavours, with a default | no | warning: the default flavour is checked |
+| any | not offered by the deck | error |
+| no flavours | yes | error: remove the setting |
+
+Both workflows pass the checked value as `gfp check drc --process`, and the
+PR base comparison reuses the head's value, so the delta compares one flavour.
+The job summary names the deck and flavour that ran. If the DRC service cannot
+be reached, the setting is passed unchecked with a warning.
+
 On a pull request the job runs that check twice: once on the head, then again
 on the base revision. It comments the difference in violation count, by
 category, and uploads the base report as `drc-base-comparison`. The comparison
 is informational. An increase does not add a failure beyond the head run's own
-result, and the `badges` branch is still updated only outside pull requests, so
-the badge stays the default-branch count. The template caller opts in with a
-`pull_request` trigger; a caller that only runs on `push` never sees the delta.
+result. The template caller opts in with a `pull_request` trigger; a caller
+that only runs on `push` never sees the delta.
+
+The `badges` branch holds one `drc.svg` that every README shows, so only runs
+on the default branch publish it, and never cancelled runs. A run on another
+branch outside a pull request (a manual run, a push) publishes nothing: its job
+summary shows its count next to the published default-branch badge, with the
+difference. When a rule reaches the DRC service's per-rule cap (999 markers),
+the count is a lower bound and the badge reads `N+`; the job summary names the
+capped rules.
 
 | Artifact (7-day retention) | Contents |
 |---|---|
@@ -69,6 +102,24 @@ archive root, with nothing stripped. `meta.json` records `project_dir`, `slug`,
 `pdk_distribution`, `pdk_import_name`, `tree_sha`, `source_repo`, and `source_sha`.
 Packaging reads both root and sample pyprojects from HEAD. The portal ZIP is
 never regenerated from the test working directory.
+
+**GDSFactory+ dependency declarations**
+
+Declare `gdsfactoryplus` bare or with a compatibility range such as
+`gdsfactoryplus>=2.2,<3`. Both the PDK wheel check and the per-sample
+`gfp-dependencies` check reject exact requirements (`==2.2.502` or
+`===2.2.502`), direct references (`gdsfactoryplus @ URL`), and uv Git,
+URL, or path sources for that package. This covers build requirements,
+runtime dependencies, extras, dependency groups, and uv dev dependencies,
+constraints (including build constraints), and overrides. Index selection,
+wildcard ranges such as `==2.2.*`, and exact versions resolved in `uv.lock`
+are allowed. A sample may still pin its PDK distribution.
+
+In both editable and released mode, CI checks the `pyproject.toml` extracted
+from each committed sample ZIP before modifying it. A failure appears in the
+project's check summary and blocks passed-test evidence for that project.
+The workflow input `gfp_version` may select an exact SDK version for a test
+run because CI applies it only to the extracted copy after validation.
 
 The suite extracts into `$RUNNER_TEMP/project` outside the checkout:
 

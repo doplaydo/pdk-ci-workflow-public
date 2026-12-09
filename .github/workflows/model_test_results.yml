@@ -1,0 +1,140 @@
+name: Model Test Results
+on:
+  workflow_call:
+    inputs:
+      checks-result:
+        description: Result of the model-checks job (JAX traceability and model metadata)
+        type: string
+        required: true
+# No permissions block: the token is whatever the caller grants. Downloading
+# an artifact of the same run needs no token scope.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-model_test_results
+  cancel-in-progress: true
+jobs:
+  # The Test code template calls this as its `model-regression` job, with
+  # `needs: [test, model-checks]`, so the required check keeps its name
+  # `model-regression / model-regression`. The numerical model tests ran once
+  # in test_code's `make test`; this job reads their recorded results.
+  model-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download model test results from test_code
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model-test-results
+          path: model-test-results
+
+      - name: Check model test results
+        if: always()
+        shell: python3 {0}
+        env:
+          CHECKS_RESULT: ${{ inputs.checks-result }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+        run: |
+          import json, os, sys
+          from pathlib import Path
+
+          root = Path("model-test-results")
+          errors, warnings, notes = [], [], []
+
+          checks = os.environ.get("CHECKS_RESULT", "")
+          if checks != "success":
+              errors.append(
+                  f"model-checks (JAX traceability and model metadata) {checks or 'did not run'}; "
+                  "see the model-checks job."
+              )
+
+          status = {}
+          try:
+              status = json.loads((root / "status.json").read_text())
+          except (OSError, ValueError):
+              text = "test_code uploaded no model test results: its job failed before `make test` or was cancelled."
+              if os.environ.get("DOWNLOAD_OUTCOME") == "failure":
+                  text += " The download step failed; check its log for an API or network error."
+              errors.append(text)
+          make_test = status.get("make_test")
+          if status and make_test not in ("success", "failure"):
+              errors.append(f"`make test` did not run in test_code (outcome: {make_test}).")
+
+          records = []
+          if (root / "results.jsonl").exists():
+              for line in (root / "results.jsonl").read_text().splitlines():
+                  try:
+                      records.append(json.loads(line))
+                  except ValueError:
+                      errors.append(f"Unreadable model test record: {line[:200]}")
+
+          outcomes, failed, collect_errors = {}, {}, []
+          collected = open_sessions = 0
+          for rec in records:
+              event = rec.get("event")
+              if event == "start":
+                  open_sessions += 1
+              elif event == "finish":
+                  open_sessions -= 1
+                  if rec.get("exitstatus") in (2, 3, 4) and not collect_errors:
+                      errors.append(f"A pytest run was interrupted or errored (exit status {rec['exitstatus']}).")
+              elif event == "collected":
+                  collected += rec.get("model_tests", 0)
+              elif event == "collect_error":
+                  collect_errors.append(rec)
+              elif event == "test":
+                  node = rec["nodeid"]
+                  if rec["outcome"] == "failed":
+                      failed.setdefault(node, rec)
+                  else:
+                      outcomes.setdefault(node, rec["outcome"])
+          for node in failed:
+              outcomes.pop(node, None)
+          if open_sessions > 0:
+              errors.append(f"{open_sessions} pytest run(s) started but did not finish.")
+          for rec in collect_errors:
+              errors.append(f"Collection error in `{rec['nodeid'] or '<session>'}`.")
+          for node in failed:
+              errors.append(f"Model test failed: `{node}`")
+
+          ran = len(outcomes) + len(failed)
+          passed = sum(1 for o in outcomes.values() if o == "passed")
+          skipped = sum(1 for o in outcomes.values() if o == "skipped")
+          if status and make_test in ("success", "failure"):
+              if ran == 0 and collected == 0 and not collect_errors:
+                  notes.append("No model tests found (no test matches `-k model`).")
+              if collected > ran:
+                  warnings.append(
+                      f"{collected - ran} collected model test(s) did not run: a pytest run stopped early."
+                  )
+              if make_test == "failure" and not failed and not collect_errors:
+                  warnings.append(
+                      "`make test` failed on non-model tests. Model tests in pytest runs after "
+                      "the failing one did not run, so these results may be incomplete."
+                  )
+
+          lines = ["## Model Regression", ""]
+          if status:
+              lines.append(
+                  f"Model tests (`-k model`) from test_code's `make test`: "
+                  f"{ran} ran, {passed} passed, {len(failed)} failed, {skipped} skipped."
+              )
+              lines.append("")
+          lines += [f"- :x: {e}" for e in errors]
+          lines += [f"- :warning: {w}" for w in warnings]
+          lines += [f"- {n}" for n in notes]
+          for rec in [*failed.values(), *collect_errors]:
+              if rec.get("text"):
+                  lines += ["", f"<details><summary><code>{rec['nodeid']}</code></summary>", "",
+                            "```", rec["text"], "```", "", "</details>"]
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a") as f:
+              f.write("\n".join(lines) + "\n")
+
+          for w in warnings:
+              print(f"::warning::{w}")
+          for n in notes:
+              print(n)
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"{ran} model test(s) ran; none failed.")

@@ -2,6 +2,11 @@ name: Test code
 
 on:
   workflow_call:
+    inputs:
+      script_ref:
+        description: Ref of this repo to fetch the pre-commit configuration and hooks from.
+        type: string
+        default: main
     secrets:
       GFP_API_KEY:
         required: false
@@ -21,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: '3.12'
       - name: Build wheel
@@ -40,45 +45,39 @@ jobs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
     - name: Fetch canonical pre-commit config
       run: |
-        python3 -c "
-        import yaml, os
-        exclude = None
-        try:
-            with open('.pre-commit-config.yaml') as f:
-                cfg = yaml.safe_load(f)
-            if cfg and 'exclude' in cfg:
-                exclude = cfg['exclude']
-        except Exception:
-            pass
-        if exclude:
-            with open('.repo-exclude', 'w') as f:
-                f.write(exclude)
-        " 2>/dev/null || true
-
-        curl -fSL "https://raw.githubusercontent.com/doplaydo/pdk-ci-workflow-public/main/templates/.pre-commit-config.yaml" \
-          -o .pre-commit-config.yaml
-
-        if [ -f .repo-exclude ]; then
-          python3 << 'PYEOF'
-        import yaml
-        with open('.repo-exclude') as f:
-            repo_exclude = f.read().strip()
-        with open('.pre-commit-config.yaml') as f:
-            cfg = yaml.safe_load(f)
-        # Union, don't replace: the canonical exclude carries fleet-wide
-        # exemptions (references/, generated sample-project build/ output) that
-        # a repo-local exclude must extend rather than silently drop.
-        canonical = (cfg.get('exclude') or '').strip()
-        cfg['exclude'] = f'(?:{canonical})|(?:{repo_exclude})' if canonical else repo_exclude
-        with open('.pre-commit-config.yaml', 'w') as f:
-            yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
-        PYEOF
-          rm .repo-exclude
-        fi
-    - name: Run pre-commit (no cache — rev uses mutable main branch)
-      run: |
         pip install pre-commit
-        pre-commit run --all-files
+        canonical_config="$RUNNER_TEMP/pdk-pre-commit.yml"
+        curl -fSL "https://raw.githubusercontent.com/doplaydo/pdk-ci-workflow-public/$SCRIPT_REF/templates/.pre-commit-config.yaml" \
+          -o "$canonical_config"
+        python3 - "$canonical_config" << 'PYEOF'
+        import os, sys
+        from pathlib import Path
+        import yaml
+
+        path = Path('.pre-commit-config.yaml')
+        try:
+            local = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+            repo_exclude = (local.get('exclude') or '').strip()
+        except (AttributeError, yaml.YAMLError):
+            repo_exclude = ''
+        cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
+        for repo in cfg['repos']:
+            if repo['repo'].rstrip('/').endswith(('/pdk-ci-workflow', '/pdk-ci-workflow-public')):
+                repo['rev'] = os.environ['SCRIPT_REF']
+        # Local exclusions extend rather than replace the canonical ones.
+        canonical = (cfg.get('exclude') or '').strip()
+        if repo_exclude:
+            cfg['exclude'] = f'(?:{canonical})|(?:{repo_exclude})' if canonical else repo_exclude
+        path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        PYEOF
+      env:
+        SCRIPT_REF: ${{ inputs.script_ref }}
+    - name: Run pre-commit (no cache — rev uses mutable main branch)
+      env:
+        # Fresh checkout, no restored pre-commit cache. This protects local
+        # installations only, where a mutable ref can stay cached indefinitely.
+        SKIP: check-hook-freshness
+      run: pre-commit run --all-files
   test_code:
     runs-on: ubuntu-latest
     steps:
@@ -88,10 +87,105 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Install dependencies
         run: |
           make install
+      # The numerical model tests run once, inside `make test`. This pytest
+      # plugin records the outcome of every test that `-k model` selects (the
+      # selection the Model Regression job used to rerun), across every pytest
+      # invocation in the Makefile. The Test code template's `model-regression`
+      # job (model_test_results.yml, same run) reads them instead of running
+      # the tests again.
+      - name: Record model test results
+        run: |
+          plugin_dir="$RUNNER_TEMP/pdk-ci-pytest"
+          results_dir="$RUNNER_TEMP/model-test-results"
+          mkdir -p "$plugin_dir" "$results_dir"
+          cat > "$plugin_dir/pdk_ci_model_results.py" << 'PYEOF'
+          """Record the outcome of the tests that ``-k model`` selects."""
+
+          import json
+          import os
+
+          import pytest
+
+          _PATH = os.environ.get("PDK_CI_MODEL_RESULTS", "")
+          _KEY = "pdk_ci_model_test"
+          _config = None
+
+
+          def _matches(item):
+              try:
+                  from _pytest.mark import KeywordMatcher
+                  from _pytest.mark.expression import Expression
+
+                  return bool(Expression.compile("model").evaluate(KeywordMatcher.from_item(item)))
+              except Exception:
+                  return any("model" in str(name).lower() for name in item.keywords)
+
+
+          def _controller():
+              return _config is not None and not hasattr(_config, "workerinput")
+
+
+          def _write(record):
+              if _PATH and _controller():
+                  with open(_PATH, "a", encoding="utf-8") as f:
+                      f.write(json.dumps(record) + "\n")
+
+
+          def _text(report):
+              return str(report.longrepr)[-4000:] if report.longrepr else ""
+
+
+          def pytest_configure(config):
+              global _config
+              _config = config
+
+
+          def pytest_sessionstart(session):
+              _write({"event": "start"})
+
+
+          @pytest.hookimpl(trylast=True)
+          def pytest_collection_modifyitems(config, items):
+              # Runs where the items are collected (each xdist worker); the
+              # mark travels to the controller in the report's user_properties.
+              for item in items:
+                  if _matches(item):
+                      item.user_properties.append((_KEY, True))
+
+
+          def pytest_collection_finish(session):
+              if session.items:
+                  selected = sum(1 for item in session.items if (_KEY, True) in item.user_properties)
+                  _write({"event": "collected", "model_tests": selected})
+
+
+          def pytest_collectreport(report):
+              if report.failed:
+                  _write({"event": "collect_error", "nodeid": report.nodeid, "text": _text(report)})
+
+
+          def pytest_runtest_logreport(report):
+              if not any(prop[0] == _KEY for prop in report.user_properties):
+                  return
+              if report.when == "call" or report.failed or report.skipped:
+                  record = {"event": "test", "nodeid": report.nodeid, "when": report.when, "outcome": report.outcome}
+                  if report.failed:
+                      record["text"] = _text(report)
+                  _write(record)
+
+
+          def pytest_sessionfinish(session, exitstatus):
+              _write({"event": "finish", "exitstatus": int(exitstatus)})
+          PYEOF
+          {
+            echo "PYTHONPATH=${PYTHONPATH:+$PYTHONPATH:}$plugin_dir"
+            echo "PDK_CI_MODEL_RESULTS=$results_dir/results.jsonl"
+            echo "PYTEST_ADDOPTS=${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p pdk_ci_model_results"
+          } >> "$GITHUB_ENV"
       # Line coverage rides along on this run of the suite. The Test code
       # template's `coverage` job (test_coverage.yml, same run) and
       # update_badges.yml download the coverage-xml artifact uploaded below
@@ -121,7 +215,43 @@ jobs:
           echo "PYTEST_ADDOPTS=${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--cov=${pkg} --cov-report=xml --cov-append" >> "$GITHUB_ENV"
           echo "enabled=true" >> "$GITHUB_OUTPUT"
       - name: Test with pytest
+        id: pytest
         run: make test
+      - name: Write make test status
+        if: ${{ !cancelled() }}
+        env:
+          MAKE_TEST: ${{ steps.pytest.outcome }}
+        run: |
+          results_dir="$RUNNER_TEMP/model-test-results"
+          mkdir -p "$results_dir"
+          touch "$results_dir/results.jsonl"
+          printf '{"make_test": "%s"}\n' "$MAKE_TEST" > "$results_dir/status.json"
+      - name: Upload model test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: model-test-results
+          path: ${{ runner.temp }}/model-test-results/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Validate line coverage
+        if: steps.cov.outputs.enabled == 'true'
+        shell: python3 {0}
+        run: |
+          import os
+          import xml.etree.ElementTree as ET
+
+          try:
+              root = ET.parse('coverage.xml').getroot()
+              if root.tag != 'coverage':
+                  raise ValueError(f'expected <coverage>, got <{root.tag}>')
+              rate = float(root.attrib['line-rate'])
+              if not 0 <= rate <= 1:
+                  raise ValueError(f'line-rate {rate} is outside [0, 1]')
+          except (OSError, ET.ParseError, KeyError, ValueError) as error:
+              raise SystemExit(f'Invalid coverage report: {error}') from error
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'Line coverage: {rate:.1%}', file=summary)
       - name: Upload coverage report
         if: steps.cov.outputs.enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -146,7 +276,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Install dependencies
         run: |
           make install
@@ -171,7 +301,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Install dependencies (no dev)
         run: |
           # UV_LOCK_UNTRACKED repos resolve the private index from GFP_API_KEY.

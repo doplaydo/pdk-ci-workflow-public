@@ -171,6 +171,7 @@ def render_summary(checks: dict[str, str], exclusions: list[str]) -> str:
 # Check id -> the exact `name:` of the workflow step behind it, so a result can
 # point at the step in the job log. Guarded by a test against the workflow file.
 CHECK_STEP_NAMES = {
+    "gfp-dependencies": "Check committed gdsfactoryplus requirements",
     "install-minimal": "Install without dev dependencies",
     "test-minimal": "gfp test: no dev dependencies",
     "install-all": "Install all extras and groups",
