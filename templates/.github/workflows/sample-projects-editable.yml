@@ -15,3 +15,5 @@ jobs:
       pdk_source: editable
     secrets:
       GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+      DEVPI_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+      DEVPI_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}

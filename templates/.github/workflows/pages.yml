@@ -12,6 +12,8 @@ jobs:
       runner: ${{ vars.DOCS_RUNNER || 'ubuntu-latest' }}  # set DOCS_RUNNER to select the docs build runner
     secrets:
       GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+      DEVPI_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+      DEVPI_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}
       SIMCLOUD_APIKEY: ${{ secrets.SIMCLOUD_APIKEY }}
   deploy-docs:
     needs: docs

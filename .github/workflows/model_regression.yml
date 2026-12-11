@@ -13,8 +13,14 @@ on:
     secrets:
       GFP_API_KEY:
         required: false
+      DEVPI_USERNAME:
+        required: false
+      DEVPI_PASSWORD:
+        required: false
 env:
   GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+  UV_INDEX_GFP_PRIVATE_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+  UV_INDEX_GFP_PRIVATE_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-model_regression
   cancel-in-progress: true

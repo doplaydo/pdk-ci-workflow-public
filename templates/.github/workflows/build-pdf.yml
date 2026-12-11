@@ -18,4 +18,6 @@ jobs:
       release_tag: ${{ inputs.release_tag }}
     secrets:
       GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+      DEVPI_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+      DEVPI_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}
       SIMCLOUD_APIKEY: ${{ secrets.SIMCLOUD_APIKEY }}

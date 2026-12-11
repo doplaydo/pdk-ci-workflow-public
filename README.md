@@ -75,6 +75,8 @@ jobs:
     uses: doplaydo/pdk-ci-workflow-public/.github/workflows/test_code.yml@main
     secrets:
       GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+      DEVPI_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+      DEVPI_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}
   coverage:
     needs: test
     if: ${{ !cancelled() }}
@@ -225,6 +227,7 @@ PDK repos must have these secrets configured and forwarded explicitly in their w
 | `GFP_API_KEY` | test_code, sample-projects, sample-project-test (optional for the suite), pages, drc, model_coverage, model_regression, update_badges; public sample workflows test only, without portal upload credentials |
 | `ANTHROPIC_API_KEY` | claude-pr-review |
 | `SIMCLOUD_APIKEY` | pages |
+| `DEVPI_USERNAME` / `DEVPI_PASSWORD` | Optional. test_code, model_regression, model_coverage, drc, pages, build-pdf, sample-projects, sample-project-test: exported as `UV_INDEX_GFP_PRIVATE_USERNAME`/`_PASSWORD` so `uv` can install extras from a PDK's `gfp-private` index. Without them that index answers 401 |
 | `GITHUB_TOKEN` | issue, update_badges (automatic) |
 
 ### Repository Variables
@@ -343,6 +346,7 @@ For PDK repositories (passed explicitly in each wrapper workflow):
 - `GFP_API_KEY` - GDSFactory Platform validation and package-index configuration (test_code, sample-projects, sample-project-test, pages, drc, model_coverage, model_regression, update_badges)
 - `ANTHROPIC_API_KEY` - Claude code reviews (claude-pr-review)
 - `SIMCLOUD_APIKEY` - Simulation cloud access (pages)
+- `DEVPI_USERNAME` / `DEVPI_PASSWORD` - Optional login for the `gfp-private` uv index (see Required Secrets)
 
 ### GitHub Pages (for documentation)
 Enable GitHub Pages in your repository settings:

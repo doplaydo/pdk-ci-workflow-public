@@ -12,3 +12,5 @@ jobs:
       enforce-model-metadata: ${{ vars.ENFORCE_MODEL_METADATA == 'true' }}
     secrets:
       GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+      DEVPI_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+      DEVPI_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}

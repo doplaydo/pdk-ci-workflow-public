@@ -616,7 +616,11 @@ def test_sample_project_secrets_match_contract(keep: str) -> None:
             apply_sync_markers((WORKFLOWS_DIR / filename).read_text(), keep=keep)
         )
         secrets = data[True]["workflow_call"]["secrets"]
-        expected = {"GFP_API_KEY": {"required": False}}
+        expected = {
+            "GFP_API_KEY": {"required": False},
+            "DEVPI_USERNAME": {"required": False},
+            "DEVPI_PASSWORD": {"required": False},
+        }
         if private:
             expected["PDK_CI_WORKFLOW_TOKEN"] = {
                 "required": filename == "sample-project-test.yml"
@@ -634,7 +638,11 @@ def test_sample_project_secrets_match_contract(keep: str) -> None:
             )
         )
         job = data["jobs"][job_id]
-        expected = {"GFP_API_KEY": "${{ secrets.GFP_API_KEY }}"}
+        expected = {
+            "GFP_API_KEY": "${{ secrets.GFP_API_KEY }}",
+            "DEVPI_USERNAME": "${{ secrets.DEVPI_USERNAME }}",
+            "DEVPI_PASSWORD": "${{ secrets.DEVPI_PASSWORD }}",
+        }
         if private:
             expected["PDK_CI_WORKFLOW_TOKEN"] = "${{ secrets.PDK_CI_WORKFLOW_TOKEN }}"
             if mode == "released":

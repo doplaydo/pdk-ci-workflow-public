@@ -18,6 +18,10 @@ on:
     secrets:
       GFP_API_KEY:
         required: false
+      DEVPI_USERNAME:
+        required: false
+      DEVPI_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -104,4 +108,6 @@ jobs:
       script_ref: ${{ inputs.script_ref }}
     secrets:
       GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+      DEVPI_USERNAME: ${{ secrets.DEVPI_USERNAME }}
+      DEVPI_PASSWORD: ${{ secrets.DEVPI_PASSWORD }}
 
