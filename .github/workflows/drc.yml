@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -72,16 +72,25 @@ jobs:
         shell: bash
         run: |
           # all_cells gets its own project so it never shares a deck with sample-project DRC.
-          slug=$(uv run python drc_project.py --slug "ci-${GITHUB_REPOSITORY#*/}-all-cells")
+          # One call prints "<slug><TAB><process>": the project, and the deck's
+          # flavour from [tool.gdsfactoryplus.drc] process, checked against the
+          # flavours the project's deck offers (empty: deck default).
+          out=$(uv run python drc_project.py --slug "ci-${GITHUB_REPOSITORY#*/}-all-cells" --process)
+          slug=${out%%$'\t'*}
+          process=""
+          if [[ "$out" == *$'\t'* ]]; then process=${out#*$'\t'}; fi
           echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          echo "process=$process" >> "$GITHUB_OUTPUT"
       - name: Run DRC
         shell: bash
         env:
           DRC_PROJECT: ${{ steps.drc-project.outputs.slug }}
+          DRC_PROCESS: ${{ steps.drc-project.outputs.process }}
         run: |
           mkdir -p build/lyrdb
           project=()
           if [ -n "$DRC_PROJECT" ]; then project=(--project "$DRC_PROJECT"); fi
+          if [ -n "$DRC_PROCESS" ]; then project+=(--process "$DRC_PROCESS"); fi
           set +e
           uv run gfp check drc build/gds/all_cells.gds "${project[@]}" --outpath build/lyrdb/all_cells.lyrdb 2>&1 | tee build/drc.log
           statuses=("${PIPESTATUS[@]}")
@@ -112,10 +121,14 @@ jobs:
         # request adds or removes violations. The base run is allowed to fail:
         # the head result above is still the job's result. Forks can run this;
         # only the comment below needs write access.
-        if: always() && github.event_name == 'pull_request'
+        # Not on cancellation: a superseded run would overwrite the PR comment
+        # with "Comparison did not run".
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DRC_PROJECT: ${{ steps.drc-project.outputs.slug }}
+          # The base runs with the head's process, so the delta compares one flavour.
+          DRC_PROCESS: ${{ steps.drc-project.outputs.process }}
         run: |
           set -euo pipefail
           head_dir="$RUNNER_TEMP/drc-head"
@@ -172,6 +185,7 @@ jobs:
             mkdir -p build/lyrdb
             project=()
             if [ -n "${DRC_PROJECT:-}" ]; then project=(--project "$DRC_PROJECT"); fi
+            if [ -n "${DRC_PROCESS:-}" ]; then project+=(--process "$DRC_PROCESS"); fi
             uv run gfp check drc build/gds/all_cells.gds "${project[@]}" \
               --outpath build/lyrdb/all_cells.lyrdb 2>&1 | tee build/drc.log
             drc_status=${PIPESTATUS[0]}
@@ -243,22 +257,39 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
       - name: Create DRC badge
-        if: always()
+        # Not on cancellation: a cancelled run has no report, and its
+        # "unavailable" badge would replace the last real count.
+        if: ${{ !cancelled() }}
+        env:
+          # The DRC service stops listing a rule's markers at its per-rule cap
+          # (drcgen DEFAULT_MAX_ERRORS = 1000, which emits 999). A rule at the
+          # cap may have more, so the count is a lower bound: "N+".
+          DRC_RULE_CAP: "999"
         run: |
           python3 - <<'PY'
+          import collections
           import os
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
           value = "unavailable"
           color = "#9f9f9f"
+          capped = []
           try:
               report = ET.parse("build/lyrdb/all_cells.lyrdb").getroot()
               items = report.find("items")
               if report.tag != "report-database" or items is None:
                   raise ValueError("Unexpected DRC report structure")
-              count = len(items.findall("item"))
-              value = str(count)
+              found = items.findall("item")
+              count = len(found)
+              per_rule = collections.Counter(
+                  (item.findtext("category") or "").strip().strip("'") for item in found
+              )
+              cap = int(os.environ.get("DRC_RULE_CAP") or 0)
+              capped = sorted(
+                  rule for rule, n in per_rule.items() if rule and cap and n >= cap
+              )
+              value = f"{count}+" if capped else str(count)
               color = "#4c1" if count == 0 else "#e05d44"
           except (OSError, ET.ParseError, ValueError):
               print("::error::DRC report is missing or invalid; no violation count is available.")
@@ -279,13 +310,20 @@ jobs:
           Path("badges/drc.svg").write_text(svg, encoding="utf-8")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(f"### DRC\n\nViolation count: **{value}**.\n")
+              if capped:
+                  rules = ", ".join(f"`{rule}`" for rule in capped)
+                  summary.write(
+                      f"\nThe count is a lower bound: these rules reached the DRC "
+                      f"service's per-rule cap of {os.environ['DRC_RULE_CAP']} markers "
+                      f"and may have more: {rules}.\n"
+                  )
           raise SystemExit(1 if value == "unavailable" else 0)
           PY
       - name: Comment on DRC error change
         # A pull_request run from a fork gets a read-only token, so the comment
         # would fail; the artifact still holds the comparison.
         if: >-
-          always()
+          !cancelled()
           && github.event_name == 'pull_request'
           && github.event.pull_request.head.repo.full_name == github.repository
         env:
@@ -316,10 +354,69 @@ jobs:
               -F body=@comment.md > /dev/null
             echo "Posted a new comment"
           fi
+      - name: Compare DRC with the default branch
+        # Runs outside pull requests on other branches (manual runs, pushes):
+        # the job summary shows this branch's count next to the published
+        # default-branch badge. Nothing is published. Pull requests get the
+        # per-rule comparison comment instead.
+        if: >-
+          !cancelled()
+          && github.event_name != 'pull_request'
+          && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          main_svg="$RUNNER_TEMP/drc-default-branch.svg"
+          if git fetch --depth=1 origin badges 2>/dev/null; then
+            git show FETCH_HEAD:drc.svg > "$main_svg" 2>/dev/null || rm -f "$main_svg"
+          fi
+          python3 - "$main_svg" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          def badge_value(path):
+              try:
+                  text = Path(path).read_text(encoding="utf-8")
+              except OSError:
+                  return None
+              match = re.search(r'aria-label="DRC errors: ([^"]*)"', text)
+              return match.group(1) if match else None
+
+          def number(value):
+              match = re.fullmatch(r"(\d+)\+?", value or "")
+              return int(match.group(1)) if match else None
+
+          branch = badge_value("badges/drc.svg") or "unavailable"
+          main = badge_value(sys.argv[1]) or "unavailable"
+          line = (
+              f"Branch `{os.environ['BRANCH']}`: **{branch}**; "
+              f"`{os.environ['DEFAULT_BRANCH']}` badge: **{main}**"
+          )
+          b, m = number(branch), number(main)
+          if b is not None and m is not None:
+              line += f" ({b - m:+d})"
+              if branch.endswith("+") or main.endswith("+"):
+                  line += ", capped counts: the difference is approximate"
+          line += (
+              ". The badge is published only from the default branch; "
+              "open a pull request for the per-rule comparison."
+          )
+          print(f"::notice::{line}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"\n{line}\n")
+          PY
       - name: Commit DRC badge
-        # Pull requests report a delta in the comment above. Publishing the
-        # badge from a PR would replace the default-branch count.
-        if: always() && github.event_name != 'pull_request'
+        # Only the default branch publishes the badge: one drc.svg backs every
+        # README, so a pull request or another branch would replace the
+        # default-branch count (other branches compare in the step above).
+        # Not on cancellation, which leaves no count to publish.
+        if: >-
+          !cancelled()
+          && github.event_name != 'pull_request'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
           if [ ! -f badges/drc.svg ]; then
             echo "::error::DRC badge generation did not produce an SVG."

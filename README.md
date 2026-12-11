@@ -81,9 +81,25 @@ jobs:
     permissions:
       contents: read
     uses: doplaydo/pdk-ci-workflow-public/.github/workflows/test_coverage.yml@main
+  model-checks:
+    uses: doplaydo/pdk-ci-workflow-public/.github/workflows/model_regression.yml@main
+    with:
+      enforce-model-metadata: ${{ vars.ENFORCE_MODEL_METADATA == 'true' }}
+    secrets:
+      GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
+  model-regression:
+    needs: [test, model-checks]
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+    uses: doplaydo/pdk-ci-workflow-public/.github/workflows/model_test_results.yml@main
+    with:
+      checks-result: ${{ needs.model-checks.result }}
 ```
 
 The `coverage` job is the required `coverage / coverage` check. `if: ${{ !cancelled() }}` matters: a plain `needs:` job is *skipped* when a test job fails, and a skipped required check counts as passing.
+
+The `model-regression` job is the required `model-regression / model-regression` check. The numerical model tests (those `-k model` selects) run once, in test_code's `make test`, which records their results; `model-regression` reads them and fails on a failed model test, as the old separate rerun did. The JAX traceability and model metadata checks run in parallel as `model-checks`, and their failure also fails `model-regression`.
 
 
 ### 2. Set up pre-commit
@@ -130,7 +146,8 @@ PDK repos reference these workflows via `workflow_call`. Create thin wrapper wor
 | `issue.yml` | add-label | Auto-labels issues with "pdk" tag |
 | `test_coverage.yml` | coverage | Line coverage check for a Test code run, read from its `coverage-xml` artifact (no second test run); called as the `coverage` job of the Test code template and fails on failed tests or a missing/invalid report |
 | `model_coverage.yml` | model-coverage | PDK model-to-cell coverage check |
-| `model_regression.yml` | model-regression | Model regression tests, JAX audit, and metadata audit with opt-in enforcement |
+| `model_regression.yml` | model-regression | JAX audit and metadata audit with opt-in enforcement; called as the `model-checks` job of the Test code template |
+| `model_test_results.yml` | model-regression | The required model regression check: reads the model test results test_code recorded during `make test` (no second test run) and the `model-checks` result; called as the `model-regression` job of the Test code template |
 | `update_badges.yml` | badges | Generate coverage, model, issue, and PR badges; coverage comes from Test code's `coverage-xml` artifact |
 
 PDK repos call these workflows from thin wrapper files in `.github/workflows/`, passing secrets explicitly. See `templates/.github/workflows/` for ready-to-copy wrappers.
@@ -157,6 +174,11 @@ fixture is present. In both modes, non-success DRC
 outcomes emit project/step warnings and appear with `(not blocking)` in the
 summary. DRC never fails the job or withholds passed-test evidence: a sample
 that passes all non-DRC checks on the released PDK is eligible for upload.
+
+In both modes, each sample's committed `pyproject.toml` must allow a range of
+GDSFactory+ versions or declare the package bare. An exact pin or direct
+reference fails the sample check. Use the workflow input `gfp_version` to test
+one SDK version. Samples may pin their PDK distribution and commit `uv.lock`.
 
 Packages are committed `git archive` ZIPs, tested after extraction outside the
 checkout. The portal receives those exact ZIP bytes: nothing is stripped,
@@ -194,7 +216,9 @@ as `<package>/data/references/`) and `.git` metadata. Empty wheel directories
 and unreadable wheels also fail. Hatch `force-include`, `sources`,
 `shared-data`, `shared-scripts`, and `extra-metadata` mappings cannot copy or
 rename reference directories into wheels, even under a different destination
-name. The list form of `sources` is checked too.
+name. The list form of `sources` is checked too. The wheel check also rejects exact
+`gdsfactoryplus` pins and direct references in the root `pyproject.toml` and
+the wheel's `Requires-Dist` metadata.
 
 Keep vendor reference fixtures outside the distributed package and exclude
 them from builds. When files are needed at runtime, move the required files
@@ -293,7 +317,7 @@ Reference configuration files are provided in `templates/` for onboarding new PD
 | Template | Purpose |
 |----------|---------|
 | `.pre-commit-config.yaml` | Canonical pre-commit config (PDK hooks + third-party tools with centralized versions) |
-| `.github/workflows/test_code.yml` | Pre-commit, pytest with coverage, GFP validation, and the required `coverage / coverage` check (a `needs:` job in the same run) |
+| `.github/workflows/test_code.yml` | Pre-commit, pytest with coverage, GFP validation, model checks, and the required `coverage / coverage` and `model-regression / model-regression` checks (`needs:` jobs in the same run) |
 | `.github/workflows/sample-projects-editable.yml` | Shared sample suite against the editable PDK on PRs, pushes to `main`, and dispatch; conditionally deployed when `*--sample-projects/` exists |
 | `.github/workflows/pages.yml` | Sphinx docs build and GitHub Pages deployment |
 | `.github/workflows/claude-pr-review.yml` | AI code review via Claude — runs once on PR open/reopen; re-run on demand with `/claude-api review` comment |
@@ -301,7 +325,6 @@ Reference configuration files are provided in `templates/` for onboarding new PD
 | `.github/workflows/gds-xor.yml` | Per-layer XOR report for GDS files changed by a PR, with old, new, and XOR in one file |
 | `.github/workflows/issue.yml` | Auto-label PDK issues |
 | `.github/workflows/model_coverage.yml` | PDK model-to-cell coverage check |
-| `.github/workflows/model_regression.yml` | Model-specific regression tests |
 | `.github/workflows/sample-projects-released.yml` | Shared sample suite against the released PDK on sample changes on `main` or dispatch; no portal upload in this repo; conditionally deployed |
 | `.github/workflows/update_badges.yml` | Generate coverage, model, issue, and PR badges after Test code succeeds on `main`, and nightly |
 | `.github/workflows/code-security.yml` | SAST (Semgrep) and SCA (Trivy) security scans |

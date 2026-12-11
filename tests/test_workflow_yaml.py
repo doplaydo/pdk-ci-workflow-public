@@ -8,7 +8,9 @@ reusable workflows.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -550,6 +552,58 @@ def test_sample_project_suite_install_modes_and_runtime_pins() -> None:
             assert "/$SCRIPT_REF/scripts/$script" in resolved
 
 
+@pytest.mark.parametrize(
+    ("requirement", "exit_code"),
+    [
+        ("gdsfactoryplus==2.2.502", 1),
+        ("gdsfactoryplus @ https://example.com/gfp.whl", 1),
+        ("gdsfactoryplus>=2.2,<3", 0),
+        ("gdsfactoryplus", 0),
+    ],
+)
+def test_sample_project_checks_shipped_requirements_before_ci_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, exit_code: int
+) -> None:
+    import shutil
+
+    workflow = _load_yaml(WORKFLOWS_DIR / "sample-project-test.yml")
+    steps = {
+        step["id"]: step for step in workflow["jobs"]["test"]["steps"] if "id" in step
+    }
+    check = steps["gfp-dependencies"]
+    position = list(steps).index
+    assert position("extract") < position("scripts") < position("gfp-dependencies")
+    assert position("gfp-dependencies") < min(
+        position("editable"), position("constraint")
+    )
+    assert "if" not in check
+    assert "'gfp-dependencies'" in steps["result"]["run"]
+    assert check["working-directory"] == "${{ runner.temp }}"
+
+    helper = "check_gdsfactoryplus_dependencies.py"
+    assert helper in steps["scripts"]["run"]
+    shutil.copy(REPO_ROOT / "scripts" / helper, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        f'[project]\ndependencies = ["acme==1.0", "{requirement}"]\n'
+    )
+    (project / "uv.lock").write_text(
+        '[[package]]\nname = "gdsfactoryplus"\nversion = "2.2.502"\n'
+    )
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    result = subprocess.run(
+        ["bash", "-ec", check["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == exit_code, result.stderr
+    if exit_code:
+        assert "project.dependencies: gdsfactoryplus must be unpinned" in result.stderr
+
+
 def test_sample_project_suite_prepares_variant_and_replaces_its_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -618,11 +672,10 @@ def test_sample_project_secrets_match_contract(keep: str) -> None:
         secrets = data[True]["workflow_call"]["secrets"]
         expected = {"GFP_API_KEY": {"required": False}}
         if private:
-            expected["PDK_CI_WORKFLOW_TOKEN"] = {
-                "required": filename == "sample-project-test.yml"
-            }
+            expected["PDK_CI_WORKFLOW_TOKEN"] = {"required": False}
             if filename == "sample-projects.yml":
                 expected["GSP_SYNC_TOKEN"] = {"required": False}
+            expected["GH_APP_PDK_WORKFLOW_PRIVATE_KEY"] = {"required": False}
         assert secrets == expected
     for mode, job_id in [
         ("editable", "test-sample-projects"),
@@ -637,6 +690,9 @@ def test_sample_project_secrets_match_contract(keep: str) -> None:
         expected = {"GFP_API_KEY": "${{ secrets.GFP_API_KEY }}"}
         if private:
             expected["PDK_CI_WORKFLOW_TOKEN"] = "${{ secrets.PDK_CI_WORKFLOW_TOKEN }}"
+            expected["GH_APP_PDK_WORKFLOW_PRIVATE_KEY"] = (
+                "${{ secrets.GH_APP_PDK_WORKFLOW_PRIVATE_KEY }}"
+            )
             if mode == "released":
                 expected["GSP_SYNC_TOKEN"] = "${{ secrets.PDK_CI_WORKFLOW_TOKEN }}"
         assert job["secrets"] == expected
@@ -837,7 +893,7 @@ def test_coverage_is_a_needs_job_of_test_code() -> None:
     assert job["permissions"] == {"contents": "read"}
     assert job["uses"].endswith("/.github/workflows/test_coverage.yml@main")
     assert "coverage" in _load_yaml(WORKFLOWS_DIR / "test_coverage.yml")["jobs"]
-    assert set(data["jobs"]) == {"test", "coverage"}
+    assert set(data["jobs"]) == {"test", "coverage", "model-checks", "model-regression"}
 
 
 def test_standalone_coverage_wrapper_is_retired() -> None:
@@ -1078,5 +1134,208 @@ def test_badges_keep_filenames_and_previous_coverage() -> None:
         assert f'"{name}"' in gen
     assert "rate = 0\n" not in gen
     push = _step(steps, "Push badges to badges branch")["run"]
-    assert "cp badges/model_coverage.svg badges/cells.svg badges/issues.svg badges/prs.svg" in push
-    assert 'if [ -f badges/coverage.svg ]; then cp badges/coverage.svg "$tmp/"; fi' in push
+    assert 'cp badges/issues.svg badges/prs.svg "$tmp/"' in push
+    assert 'for badge in coverage model_coverage cells; do' in push
+    assert 'if [ -f "badges/$badge.svg" ]; then cp "badges/$badge.svg" "$tmp/"; fi' in push
+
+
+def test_model_checks_do_not_rerun_pytest() -> None:
+    steps = _steps(WORKFLOWS_DIR / 'model_regression.yml', 'model-regression')
+    assert _step(steps, 'Check model JAX jittability')
+    assert _step(steps, 'Check model metadata')
+    assert not any('make test' in step.get('run', '') for step in steps)
+
+
+@pytest.mark.parametrize('rate, succeeds', [('0.42', True), ('nan', False), ('1.1', False), (None, False)])
+def test_pytest_job_validates_coverage_before_upload(
+    tmp_path: Path, rate: str | None, succeeds: bool
+) -> None:
+    steps = _steps(WORKFLOWS_DIR / 'test_code.yml', 'test_code')
+    validate = _step(steps, 'Validate line coverage')
+    assert steps.index(validate) < steps.index(_step(steps, 'Upload coverage report'))
+    if rate is not None:
+        (tmp_path / 'coverage.xml').write_text(f'<coverage line-rate="{rate}"/>')
+    summary = tmp_path / 'summary.md'
+    result = subprocess.run(
+        [sys.executable, '-c', validate['run']], cwd=tmp_path,
+        env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)}, capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) is succeeds
+    if succeeds:
+        assert 'Line coverage: 42.0%' in summary.read_text()
+    else:
+        assert 'Invalid coverage report' in result.stderr
+
+
+def test_model_badge_reuses_reporting_artifact_for_same_commit() -> None:
+    producer = _steps(WORKFLOWS_DIR / 'model_coverage.yml', 'model-coverage')
+    assert _step(producer, 'Upload model coverage data')['with']['name'] == 'model-coverage'
+    badges = _steps(WORKFLOWS_DIR / 'update_badges.yml', 'badges')
+    fetch = _step(badges, 'Fetch model coverage for this commit')['run']
+    assert '--commit "$sha"' in fetch
+    assert '--name model-coverage' in fetch
+    assert any('model-coverage.json' in step.get('run', '') for step in badges)
+    assert not any('make install' in step.get('run', '') for step in badges)
+
+
+@pytest.mark.parametrize('counts', [None, '{"registered_cells": 20, "relevant_cells": 8, "with_model": 2}'])
+def test_model_badge_renders_report_or_leaves_existing_badge_alone(
+    tmp_path: Path, counts: str | None
+) -> None:
+    reports = tmp_path / 'pdk-metrics'
+    reports.mkdir()
+    if counts is not None:
+        (reports / 'model-coverage.json').write_text(counts)
+    script = _step(_steps(WORKFLOWS_DIR / 'update_badges.yml', 'badges'), 'Generate all badges')
+    subprocess.run(
+        [sys.executable, '-c', script['run']], cwd=tmp_path, check=True,
+        env={**os.environ, 'RUNNER_TEMP': str(tmp_path), 'PATH': ''},
+    )
+    badge_dir = tmp_path / 'badges'
+    if counts is None:
+        assert not (badge_dir / 'model_coverage.svg').exists()
+        assert not (badge_dir / 'cells.svg').exists()
+    else:
+        assert '>25%</text>' in (badge_dir / 'model_coverage.svg').read_text()
+        assert '>20</text>' in (badge_dir / 'cells.svg').read_text()
+
+
+# ── Model regression reads test_code's model test results ──────────
+
+
+def test_model_regression_is_a_needs_job_of_test_code() -> None:
+    """The required ``model-regression / model-regression`` check is a job of
+    the Test code run: it waits for test_code and the parallel model-checks
+    job and reads their results instead of running the tests again."""
+    data = _template("test_code.yml")
+    checks = data["jobs"]["model-checks"]
+    assert "needs" not in checks, "JAX and metadata checks run in parallel with test_code"
+    assert checks["uses"].endswith("/.github/workflows/model_regression.yml@main")
+    job = data["jobs"]["model-regression"]
+    assert job["needs"] == ["test", "model-checks"]
+    # A skipped required check passes; it must run and fail instead.
+    assert job["if"] == "${{ !cancelled() }}"
+    assert job["permissions"] == {"contents": "read"}
+    assert job["uses"].endswith("/.github/workflows/model_test_results.yml@main")
+    assert job["with"]["checks-result"] == "${{ needs.model-checks.result }}"
+    assert "model-regression" in _load_yaml(WORKFLOWS_DIR / "model_test_results.yml")["jobs"]
+
+
+def test_standalone_model_regression_wrapper_is_retired() -> None:
+    from hooks.check_template_drift import DEPRECATED_TEMPLATES, TEMPLATES
+
+    rel = ".github/workflows/model_regression.yml"
+    assert not (TEMPLATES_DIR / "model_regression.yml").exists()
+    assert rel not in TEMPLATES
+    assert rel in DEPRECATED_TEMPLATES
+
+
+def test_test_code_records_and_uploads_model_results() -> None:
+    steps = _steps(WORKFLOWS_DIR / "test_code.yml", "test_code")
+    names = [s.get("name") for s in steps]
+    record = names.index("Record model test results")
+    assert record < names.index("Test with pytest") < names.index("Upload model test results")
+    upload = _step(steps, "Upload model test results")
+    assert upload["if"] == "${{ !cancelled() }}"
+    assert upload["with"]["name"] == "model-test-results"
+
+
+def _model_plugin(tmp_path: Path) -> Path:
+    import textwrap
+
+    run = _step(_steps(WORKFLOWS_DIR / "test_code.yml", "test_code"), "Record model test results")["run"]
+    plugin = run.split("<< 'PYEOF'\n", 1)[1].split("PYEOF\n", 1)[0]
+    plugin_dir = tmp_path / "plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / "pdk_ci_model_results.py").write_text(textwrap.dedent(plugin))
+    return plugin_dir
+
+
+def _run_model_suite(tmp_path: Path, tests: str, make_test: str = "success") -> Path:
+    """Run pytest on *tests* with the recording plugin, like test_code does."""
+    plugin_dir = _model_plugin(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "test_suite.py").write_text(tests)
+    results = tmp_path / "out" / "model-test-results"
+    results.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(plugin_dir),
+        "PYTEST_ADDOPTS": "-p pdk_ci_model_results -p no:cacheprovider",
+        "PDK_CI_MODEL_RESULTS": str(results / "results.jsonl"),
+    }
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "test_suite.py"], cwd=project, env=env, capture_output=True)
+    (results / "status.json").write_text(f'{{"make_test": "{make_test}"}}')
+    return tmp_path / "out"
+
+
+def _check_model_results(out: Path, checks: str = "success") -> subprocess.CompletedProcess:
+    step = _step(_steps(WORKFLOWS_DIR / "model_test_results.yml", "model-regression"), "Check model test results")
+    env = {**os.environ, "CHECKS_RESULT": checks, "GITHUB_STEP_SUMMARY": str(out / "summary.md")}
+    return subprocess.run([sys.executable, "-c", step["run"]], cwd=out, env=env, capture_output=True, text=True)
+
+
+MODEL_SUITE = """
+import pytest
+def test_model_ok(): pass
+def test_other(): assert {other}
+def test_model_value(): assert {model}
+@pytest.fixture
+def broken():
+    yield
+    raise RuntimeError("teardown")
+def test_model_teardown({fixture}): pass
+"""
+
+
+@pytest.mark.parametrize(
+    "model, fixture, other, make_test, fails",
+    [
+        ("True", "", "True", "success", None),
+        ("False", "", "True", "failure", "test_model_value"),
+        ("True", "broken", "True", "failure", "test_model_teardown"),
+        # A non-model failure does not fail model-regression.
+        ("True", "", "False", "failure", None),
+    ],
+)
+def test_model_regression_fails_only_on_model_test_failures(
+    tmp_path: Path, model: str, fixture: str, other: str, make_test: str, fails: str | None
+) -> None:
+    out = _run_model_suite(tmp_path, MODEL_SUITE.format(model=model, fixture=fixture, other=other), make_test)
+    result = _check_model_results(out)
+    assert (result.returncode == 0) is (fails is None), result.stdout
+    if fails:
+        assert f"Model test failed: `test_suite.py::{fails}`" in result.stdout
+    summary = (out / "summary.md").read_text()
+    assert "3 ran" in summary, "-k model selects the three model tests, not test_other"
+
+
+def test_model_regression_passes_without_model_tests(tmp_path: Path) -> None:
+    out = _run_model_suite(tmp_path, "def test_plain(): pass\n")
+    result = _check_model_results(out)
+    assert result.returncode == 0
+    assert "No model tests found" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "setup, checks, message",
+    [
+        ("none", "success", "uploaded no model test results"),
+        ("skipped", "success", "`make test` did not run"),
+        ("success", "failure", "model-checks (JAX traceability and model metadata) failure"),
+        ("success", "skipped", "model-checks (JAX traceability and model metadata) skipped"),
+    ],
+)
+def test_model_regression_fails_without_complete_results(
+    tmp_path: Path, setup: str, checks: str, message: str
+) -> None:
+    out = tmp_path / "out"
+    results = out / "model-test-results"
+    results.mkdir(parents=True)
+    if setup != "none":
+        (results / "status.json").write_text(f'{{"make_test": "{setup}"}}')
+        (results / "results.jsonl").write_text("")
+    result = _check_model_results(out, checks)
+    assert result.returncode == 1
+    assert message in result.stdout

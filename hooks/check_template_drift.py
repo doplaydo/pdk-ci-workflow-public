@@ -27,7 +27,6 @@ TEMPLATES: list[str] = [
     ".github/workflows/gds-xor.yml",
     ".github/workflows/issue.yml",
     ".github/workflows/model_coverage.yml",
-    ".github/workflows/model_regression.yml",
     ".github/workflows/pages.yml",
     ".github/workflows/build-pdf.yml",
     ".github/workflows/test_code.yml",
@@ -60,6 +59,9 @@ DEPRECATED_TEMPLATES: list[str] = [
     # Coverage is now the `coverage` job of the Test code template (needs:
     # test, same run). The standalone workflow_run wrapper is retired.
     ".github/workflows/test_coverage.yml",
+    # Model Regression is now the `model-checks` and `model-regression` jobs
+    # of the Test code template; the latter reads test_code's model results.
+    ".github/workflows/model_regression.yml",
 ]
 
 # Files that must never be committed to a PDK repo (secrets, local env

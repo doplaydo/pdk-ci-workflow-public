@@ -158,3 +158,170 @@ def test_drc_passes_project(tmp_path, project):
     args = (tmp_path / "build/drc.log").read_text()
     assert ("--project ci-mypdk" in args) == bool(project)
 
+
+def _items(rule: str, n: int) -> str:
+    return f"<item><category>'{rule}'</category></item>" * n
+
+
+@pytest.mark.parametrize("audience", ["private", "public"])
+@pytest.mark.parametrize(
+    "items,value,capped",
+    [
+        (_items("S1.A", 999) + _items("S2.B", 3), "1002+", ["S1.A"]),
+        (_items("S1.A", 998) + _items("S2.B", 3), "1001", []),
+        (_items("S1.A", 999) + _items("S2.B", 1000), "1999+", ["S1.A", "S2.B"]),
+    ],
+    ids=["one-capped", "below-cap", "two-capped"],
+)
+def test_badge_marks_capped_counts_as_lower_bound(
+    tmp_path, audience, items, value, capped
+):
+    """A rule at the DRC service's per-rule cap makes the count a lower bound."""
+    report = tmp_path / "build/lyrdb/all_cells.lyrdb"
+    report.parent.mkdir(parents=True)
+    report.write_text(f"<report-database><items>{items}</items></report-database>")
+    summary = tmp_path / "summary.md"
+    data = yaml.safe_load(apply_sync_markers(WORKFLOW.read_text(), keep=audience))
+    step = next(
+        s for s in data["jobs"]["drc"]["steps"] if s.get("name") == "Create DRC badge"
+    )
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**os.environ, **step["env"], "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    svg = ET.parse(tmp_path / "badges/drc.svg").getroot()
+    assert svg.attrib["aria-label"] == f"DRC errors: {value}"
+    text = summary.read_text()
+    assert ("lower bound" in text) == bool(capped)
+    for rule in capped:
+        assert f"`{rule}`" in text
+
+
+def _steps(audience: str = "private") -> dict:
+    data = yaml.safe_load(apply_sync_markers(WORKFLOW.read_text(), keep=audience))
+    return {s.get("name"): s for s in data["jobs"]["drc"]["steps"]}
+
+
+@pytest.mark.parametrize("audience", ["private", "public"])
+def test_badge_publishes_only_from_the_default_branch_and_never_on_cancel(audience):
+    steps = _steps(audience)
+    default = (
+        "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    )
+    commit = steps["Commit DRC badge"]["if"]
+    assert "!cancelled()" in commit and "always()" not in commit
+    assert default in commit
+    assert "github.event_name != 'pull_request'" in commit
+    assert steps["Create DRC badge"]["if"] == "${{ !cancelled() }}"
+    compare = steps["Compare DRC with the default branch"]["if"]
+    assert default.replace("==", "!=") in compare
+    assert (
+        "!cancelled()" in compare and "github.event_name != 'pull_request'" in compare
+    )
+
+
+def _git(*args, cwd):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def _badge(value: str) -> str:
+    return f'<svg aria-label="DRC errors: {value}"></svg>'
+
+
+@pytest.mark.parametrize(
+    "main,branch,expected",
+    [
+        ("2703", "2708", "Branch `feature`: **2708**; `main` badge: **2703** (+5)."),
+        ("2708", "2700", "Branch `feature`: **2700**; `main` badge: **2708** (-8)."),
+        ("2708+", "2709+", "(+1), capped counts: the difference is approximate."),
+        (
+            "unavailable",
+            "12",
+            "Branch `feature`: **12**; `main` badge: **unavailable**.",
+        ),
+        (None, "12", "`main` badge: **unavailable**."),
+    ],
+    ids=["more", "fewer", "capped", "main-unavailable", "no-badges-branch"],
+)
+def test_branch_run_compares_with_the_default_branch_badge(
+    tmp_path, main, branch, expected
+):
+    """Outside pull requests, other branches print both counts and publish nothing."""
+    origin = tmp_path / "origin.git"
+    _git("init", "-q", "--bare", str(origin), cwd=tmp_path)
+    if main is not None:
+        seed = tmp_path / "seed"
+        _git("init", "-q", "-b", "badges", str(seed), cwd=tmp_path)
+        (seed / "drc.svg").write_text(_badge(main))
+        _git("add", "drc.svg", cwd=seed)
+        _git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "badge",
+            cwd=seed,
+        )
+        _git("push", "-q", str(origin), "badges", cwd=seed)
+    work = tmp_path / "work"
+    _git("init", "-q", str(work), cwd=tmp_path)
+    _git("remote", "add", "origin", str(origin), cwd=work)
+    (work / "badges").mkdir()
+    (work / "badges/drc.svg").write_text(_badge(branch))
+    summary = tmp_path / "summary.md"
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    result = subprocess.run(
+        [
+            "bash",
+            "-eo",
+            "pipefail",
+            "-c",
+            _steps()["Compare DRC with the default branch"]["run"],
+        ],
+        cwd=work,
+        env={
+            **os.environ,
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "RUNNER_TEMP": str(runner_temp),
+            "BRANCH": "feature",
+            "DEFAULT_BRANCH": "main",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    text = summary.read_text()
+    assert expected in text
+    assert "published only from the default branch" in text
+    assert f"::notice::" in result.stdout
+    # Nothing is published: no badges branch is created or changed.
+    refs = subprocess.run(
+        ["git", "ls-remote", "--heads", str(origin)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert ("refs/heads/badges" in refs) == (main is not None)
+
+
+@pytest.mark.parametrize("audience", ["private", "public"])
+def test_cancelled_runs_do_not_touch_the_pr_comparison(audience):
+    """A superseded (cancelled) PR run must not overwrite the delta comment."""
+    steps = _steps(audience)
+    for name in (
+        "Compare DRC against the base revision",
+        "Comment on DRC error change",
+    ):
+        condition = steps[name]["if"]
+        assert "!cancelled()" in condition and "always()" not in condition, name
+    # Log redaction and artifact uploads stay unconditional.
+    assert steps["Redact DRC log"]["if"] == "always()"

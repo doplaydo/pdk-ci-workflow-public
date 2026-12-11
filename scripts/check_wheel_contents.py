@@ -1,12 +1,20 @@
-"""Reject reference fixtures and Git metadata in PDK wheels."""
+"""Validate PDK wheel contents and dependency declarations."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 import zipfile
+from email.parser import BytesHeaderParser
+from email.policy import default
 from pathlib import Path
 from typing import Any
+
+from check_gdsfactoryplus_dependencies import (
+    GDSFACTORYPLUS_PIN_ERROR,
+    check_dependency_declarations,
+    has_gdsfactoryplus_pin,
+)
 
 try:
     import tomllib
@@ -70,13 +78,28 @@ def check_build_mappings(config: dict[str, Any]) -> list[str]:
 
 
 def check_wheel(wheel_path: Path) -> list[str]:
-    """Inspect archive membership without extracting or importing the PDK."""
+    """Inspect archive paths and metadata without extracting or importing the PDK."""
     with zipfile.ZipFile(wheel_path) as archive:
-        return [
+        errors = [
             f"{entry.filename}: {reason}"
             for entry in archive.infolist()
             if (reason := forbidden_path_reason(entry.filename))
         ]
+        parser = BytesHeaderParser(policy=default)
+        for entry in archive.infolist():
+            path = Path(entry.filename)
+            if (
+                len(path.parts) == 2
+                and path.parent.suffix == ".dist-info"
+                and path.name == "METADATA"
+            ):
+                metadata = parser.parsebytes(archive.read(entry))
+                if any(
+                    has_gdsfactoryplus_pin(item)
+                    for item in metadata.get_all("Requires-Dist", [])
+                ):
+                    errors.append(f"{entry.filename}: {GDSFACTORYPLUS_PIN_ERROR}")
+        return errors
 
 
 def collect_wheels(paths: list[Path]) -> list[Path]:
@@ -101,14 +124,16 @@ def main(argv: list[str] | None = None) -> int:
         "paths", type=Path, nargs="+", help="Wheel files or directories"
     )
     parser.add_argument(
-        "--pyproject", type=Path, help="Also validate Hatch build mappings"
+        "--pyproject", type=Path, help="Also validate Hatch mappings and dependencies"
     )
     arguments = parser.parse_args(argv)
     errors = []
     try:
         if arguments.pyproject:
             with arguments.pyproject.open("rb") as source:
-                errors.extend(check_build_mappings(tomllib.load(source)))
+                config = tomllib.load(source)
+            errors.extend(check_build_mappings(config))
+            errors.extend(check_dependency_declarations(config))
         wheels = collect_wheels(arguments.paths)
         for wheel in wheels:
             violations = check_wheel(wheel)
@@ -121,13 +146,17 @@ def main(argv: list[str] | None = None) -> int:
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
-        print(
-            "Reference fixtures and Git metadata must not ship in wheels. "
-            "Move required runtime files into the PDK package, for example "
-            "<package>/gds/ or <package>/models/data/, update their readers, "
-            "and exclude reference-only directories from the build.",
-            file=sys.stderr,
-        )
+        if any(
+            "reference directory " in error or "Git metadata" in error
+            for error in errors
+        ):
+            print(
+                "Reference fixtures and Git metadata must not ship in wheels. "
+                "Move required runtime files into the PDK package, for example "
+                "<package>/gds/ or <package>/models/data/, update their readers, "
+                "and exclude reference-only directories from the build.",
+                file=sys.stderr,
+            )
         return 1
     return 0
 
