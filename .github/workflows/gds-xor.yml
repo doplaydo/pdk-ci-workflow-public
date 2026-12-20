@@ -7,6 +7,11 @@ on:
         required: false
         default: "*.gds"
         description: 'Git pathspec limiting which GDS files are compared (default: every *.gds)'
+      exclude:
+        type: string
+        required: false
+        default: "references/"
+        description: 'Git pathspec of GDS files never compared (default: the vendored foundry drops under references/; empty compares everything)'
       max-files:
         type: number
         required: false
@@ -46,12 +51,18 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PATHSPEC: ${{ inputs.pathspec }}
+          EXCLUDE: ${{ inputs.exclude }}
           MAX_FILES: ${{ inputs.max-files }}
         run: |
           set -euo pipefail
+          # references/ holds foundry library drops. A new drop is a new file,
+          # so its XOR is the whole library as "added": thousands of layers
+          # that take half an hour to render and review nothing.
+          pathspecs=("$PATHSPEC")
+          [ -z "$EXCLUDE" ] || pathspecs+=(":(exclude)$EXCLUDE")
           # --no-renames so a moved GDS is reported as one delete plus one add;
           # both paths then resolve on the side they exist on.
-          git diff --name-only --no-renames "$BASE_SHA" HEAD -- "$PATHSPEC" > changed.txt || true
+          git diff --name-only --no-renames "$BASE_SHA" HEAD -- "${pathspecs[@]}" > changed.txt || true
           count=$(wc -l < changed.txt | tr -d ' ')
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "Changed GDS files ($count):"
