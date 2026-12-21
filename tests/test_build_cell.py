@@ -198,6 +198,56 @@ def run_all_cells(project: Path, *args: str) -> subprocess.CompletedProcess:
 PDK_SECTION = '[tool.gdsfactoryplus.pdk]\nname = "fakepdk"\n'
 
 
+def test_all_cells_prefers_registered_factory(tmp_path: Path) -> None:
+    project = make_project(tmp_path, PDK_SECTION)
+    (project / "fakepdk/__init__.py").write_text(
+        FAKE_PDK + '\nPDK.cells["all_cells"] = lambda: _Component("registered")\n'
+    )
+    (project / "all_cells.py").write_text('raise AssertionError("unused sample")\n')
+
+    result = run_all_cells(project)
+
+    assert result.returncode == 0, result.stderr
+    assert (project / "build/gds/all_cells.gds").read_text() == "registered"
+    assert not (project / "pack_spacing.txt").exists()
+
+
+def test_all_cells_loads_sample_for_configured_pdk(tmp_path: Path) -> None:
+    project = make_project(tmp_path, PDK_SECTION)
+    other = project / "a-other--project"
+    other.mkdir()
+    (other / "pyproject.toml").write_text(PDK_SECTION.replace('"fakepdk"', '"other"'))
+    (other / "all_cells.py").write_text('raise AssertionError("other PDK")\n')
+
+    sample = project / "z-sample--project" / "my_sample"
+    sample.mkdir(parents=True)
+    (sample / "__init__.py").touch()
+    (sample.parent / "pyproject.toml").write_text(PDK_SECTION)
+    (sample / "cells.py").write_text("from fakepdk import _Component as Component\n")
+    (sample / "all_cells.py").write_text(
+        'from .cells import Component\n\ndef all_cells():\n    return Component("sample")\n'
+    )
+
+    result = run_all_cells(project, "--skip", "straight", "--spacing", "200")
+
+    assert result.returncode == 0, result.stderr
+    assert (project / "build/gds/all_cells.gds").read_text() == "sample"
+    assert not (project / "pack_spacing.txt").exists()
+
+
+def test_all_cells_reports_authored_sample_failure(tmp_path: Path) -> None:
+    project = make_project(tmp_path, PDK_SECTION)
+    (project / "all_cells.py").write_text(
+        'def all_cells():\n    raise RuntimeError("could not build sample")\n'
+    )
+
+    result = run_all_cells(project)
+
+    assert result.returncode != 0
+    assert "could not build sample" in result.stderr
+    assert not (project / "build/gds/all_cells.gds").exists()
+
+
 @pytest.mark.parametrize(
     ("extra", "args", "expected"),
     [

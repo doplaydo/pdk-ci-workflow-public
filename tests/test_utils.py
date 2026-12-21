@@ -11,8 +11,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from hooks._utils import (
+    GENERATION_V2,
+    GENERATION_V3,
     CheckResult,
     apply_sync_markers,
+    called_name,
     find_assignments,
     find_band_dirs,
     find_cell_files,
@@ -24,6 +27,8 @@ from hooks._utils import (
     has_google_args_section,
     has_if_name_main,
     is_gf_cell_decorator,
+    is_technology_call,
+    kit_generation,
     parse_file,
     returns_component,
 )
@@ -459,3 +464,133 @@ class TestApplySyncMarkers:
             apply_sync_markers(text, keep="private")
             == "before\nsecret_line\nafter\n"
         )
+
+
+class TestKitGeneration:
+    """The generation is declared in pyproject, never inferred."""
+
+    def _kit(self, tmp_path: Path, pyproject: str) -> Path:
+        (tmp_path / "pyproject.toml").write_text(textwrap.dedent(pyproject))
+        return tmp_path
+
+    def test_undeclared_is_v2(self, tmp_path: Path, monkeypatch) -> None:
+        """A kit that says nothing is v2 - every kit that exists today."""
+        self._kit(tmp_path, """\
+            [project]
+            name = "mykit"
+            """)
+        monkeypatch.chdir(tmp_path)
+        assert kit_generation() == GENERATION_V2
+
+    def test_int_declaration_is_v3(self, tmp_path: Path, monkeypatch) -> None:
+        self._kit(tmp_path, """\
+            [project]
+            name = "mykit"
+
+            [tool.gdsfactoryplus]
+            generation = 3
+            """)
+        monkeypatch.chdir(tmp_path)
+        assert kit_generation() == GENERATION_V3
+
+    def test_string_declarations_are_accepted(self, tmp_path: Path, monkeypatch) -> None:
+        for written in ('"3"', '"v3"', '"V3"'):
+            self._kit(tmp_path, f"""\
+                [project]
+                name = "mykit"
+
+                [tool.gdsfactoryplus]
+                generation = {written}
+                """)
+            monkeypatch.chdir(tmp_path)
+            assert kit_generation() == GENERATION_V3, written
+
+    def test_explicit_v2_is_v2(self, tmp_path: Path, monkeypatch) -> None:
+        self._kit(tmp_path, """\
+            [project]
+            name = "mykit"
+
+            [tool.gdsfactoryplus]
+            generation = 2
+            """)
+        monkeypatch.chdir(tmp_path)
+        assert kit_generation() == GENERATION_V2
+
+    def test_v3_shaped_kit_without_the_key_stays_v2(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """The whole point: v3 evidence in the source is not a declaration.
+
+        A v2 kit that imports gdsfactory's Technology, or binds TECH to a
+        Technology instance, must not be switched to the v3 checks by accident -
+        that would skip the Pdk(), LAYER_VIEWS, LAYER_STACK and cross_sections
+        checks silently.
+        """
+        self._kit(tmp_path, """\
+            [project]
+            name = "mykit"
+            """)
+        pkg = tmp_path / "mykit"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("")
+        (pkg / "tech.py").write_text(
+            textwrap.dedent("""\
+            from gdsfactory.pdk import Technology
+
+            TECH = Technology(name="x", layers=LAYER)
+            """)
+        )
+        monkeypatch.chdir(tmp_path)
+        assert kit_generation() == GENERATION_V2
+
+
+class TestTechnologyCallHelpers:
+    def _call(self, source: str) -> ast.Call:
+        return next(
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+        )
+
+    def test_gf_technology(self) -> None:
+        assert is_technology_call(self._call("gf.Technology(layers=LAYER)"))
+
+    def test_bare_technology(self) -> None:
+        assert is_technology_call(self._call("Technology(layers=LAYER)"))
+
+    def test_other_constructor(self) -> None:
+        assert not is_technology_call(self._call("Tech()"))
+
+    def test_not_a_call(self) -> None:
+        assert not is_technology_call(ast.parse("TECH").body[0].value)
+
+    def test_called_name(self) -> None:
+        assert called_name(self._call("gf.cell()").func) == "cell"
+        assert called_name(self._call("straight()").func) == "straight"
+
+
+class TestTechnologyCallHelpers:
+    def _call(self, source: str) -> ast.Call:
+        return next(
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+        )
+
+    def test_gf_technology(self) -> None:
+        assert is_technology_call(self._call("gf.Technology(layers=LAYER)"))
+
+    def test_bare_technology(self) -> None:
+        assert is_technology_call(self._call("Technology(layers=LAYER)"))
+
+    def test_other_constructor(self) -> None:
+        assert not is_technology_call(self._call("Tech()"))
+
+    def test_not_a_call(self) -> None:
+        assert not is_technology_call(ast.parse("TECH").body[0].value)
+
+    def test_called_name(self) -> None:
+        assert called_name(self._call("gf.cell()").func) == "cell"
+        assert called_name(self._call("straight()").func) == "straight"
+
+
