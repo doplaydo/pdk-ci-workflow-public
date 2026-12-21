@@ -796,6 +796,19 @@ def _step(steps: list[dict], name: str) -> dict:
     return next(s for s in steps if s.get("name") == name)
 
 
+def test_gfp_jobs_opt_in_to_the_gdsfactoryplus_extra() -> None:
+    """Open-source PDKs ship gdsfactoryplus as an opt-in extra; the GF+ jobs
+    install all extras instead of requiring a dev-group self-reference."""
+    path = WORKFLOWS_DIR / "test_code.yml"
+    run = _step(_steps(path, "test_gfp"), "Test with pytest")["run"]
+    assert run == "uv run --all-extras gfp test"
+    run = _step(_steps(path, "test_gfp_no_dev"), "Install gdsfactoryplus")["run"]
+    assert "uv export --frozen --no-hashes --all-extras" in run
+    # `xargs` would split an environment marker into separate arguments.
+    assert "xargs" not in run
+    assert run.endswith("uv pip install -r -")
+
+
 def test_test_code_uploads_coverage_from_its_own_run() -> None:
     """``make test`` runs once with coverage and uploads ``coverage.xml``;
     the coverage and badge workflows consume that artifact."""

@@ -387,6 +387,75 @@ def test_write_comment_embeds_every_image_when_uncapped(tmp_path):
     assert "further layer" not in body
 
 
+def _library_diff(n_cells: int, cell_name: str = "CELL") -> list:
+    m = gds_xor_report
+    cells = [
+        m.CellDiff(
+            cell=f"{cell_name}_{i}",
+            old_cell=None,
+            new_cell=f"{cell_name}_{i}",
+            layers=[
+                m.LayerDiff(
+                    layer="1/0",
+                    added_um2=float(i),
+                    removed_um2=0.0,
+                    added_polygons=1,
+                    removed_polygons=0,
+                )
+            ],
+        )
+        for i in range(n_cells)
+    ]
+    return [m.FileDiff(relpath="lib.gds", status="added", cells=cells)]
+
+
+def test_summary_table_keeps_the_largest_rows_in_report_order(tmp_path):
+    path = tmp_path / "summary.md"
+
+    gds_xor_report.write_markdown(_library_diff(5), path, "art", max_rows=2)
+
+    body = path.read_text()
+    # CELL_4 and CELL_3 are the largest; CELL_3 still precedes CELL_4.
+    assert "`CELL_0`" not in body
+    assert "`CELL_2`" not in body
+    assert body.index("`CELL_3`") < body.index("`CELL_4`")
+    assert "The 2 largest of 5 differing layers are listed" in body
+
+
+def test_summary_table_uncapped_lists_every_row(tmp_path):
+    path = tmp_path / "summary.md"
+
+    gds_xor_report.write_markdown(_library_diff(5), path, "art", max_rows=-1)
+
+    body = path.read_text()
+    assert all(f"`CELL_{i}`" in body for i in range(5))
+    assert "largest of" not in body
+
+
+def test_a_whole_new_library_still_fits_in_a_github_comment(tmp_path):
+    # A new foundry library is thousands of (cell, layer) rows with long cell
+    # names; posting them all made GitHub reject the comment with HTTP 422.
+    summary = tmp_path / "summary.md"
+    diffs = _library_diff(5000, cell_name="FOUNDRY_BB_" + "X" * 150)
+    gds_xor_report.write_markdown(diffs, summary, "art", max_rows=-1)
+    images = [
+        (
+            "lib.gds",
+            f"FOUNDRY_BB_{i}",
+            "1/0",
+            f"png/{'n' * 200}.png",
+            f"png/{'x' * 200}.png",
+            1.0,
+        )
+        for i in range(12)
+    ]
+    comment = tmp_path / "comment.md"
+    gds_xor_report.write_comment(summary.read_text(), images, comment, 12)
+
+    assert len(comment.read_text()) < 65536
+    assert "differing layers are listed" in comment.read_text()
+
+
 def test_image_name_is_filesystem_safe():
     assert (
         gds_xor_report.image_name("tests/gds_ref/cross.gds", "TOP", "WG (1/0)")
