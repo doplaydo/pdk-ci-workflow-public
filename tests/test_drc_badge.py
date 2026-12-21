@@ -163,6 +163,37 @@ def _items(rule: str, n: int) -> str:
     return f"<item><category>'{rule}'</category></item>" * n
 
 
+def test_workflow_runs_filtered_drc_with_the_resolved_selection(tmp_path):
+    fake_uv = """uv() {
+      printf '%s\n' "$@"
+      echo '<report-database><items/></report-database>' > build/lyrdb/all_cells.lyrdb
+    }
+    """
+    selection = tmp_path / "run data" / "selection.json"
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", fake_uv + step_script("Run DRC", "private")],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "DRC_PROJECT": "ci-test",
+            "DRC_PROCESS": "v1",
+            "DRC_RULE_SELECTION": str(selection),
+        },
+        check=True,
+    )
+    assert (tmp_path / "build/drc.log").read_text().splitlines() == [
+        "run",
+        "python",
+        "drc_rules.py",
+        "run",
+        "ci-test",
+        "v1",
+        str(selection),
+        "build/gds/all_cells.gds",
+        "build/lyrdb/all_cells.lyrdb",
+    ]
+
+
 @pytest.mark.parametrize("audience", ["private", "public"])
 @pytest.mark.parametrize(
     "items,value,capped",
@@ -188,7 +219,11 @@ def test_badge_marks_capped_counts_as_lower_bound(
     result = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", step["run"]],
         cwd=tmp_path,
-        env={**os.environ, **step["env"], "GITHUB_STEP_SUMMARY": str(summary)},
+        env={
+            **os.environ,
+            "DRC_RULE_CAP": step["env"]["DRC_RULE_CAP"],
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -200,6 +235,30 @@ def test_badge_marks_capped_counts_as_lower_bound(
     assert ("lower bound" in text) == bool(capped)
     for rule in capped:
         assert f"`{rule}`" in text
+
+
+def test_badge_marks_filtered_zero_as_a_lower_bound(tmp_path):
+    report = tmp_path / "build/lyrdb/all_cells.lyrdb"
+    report.parent.mkdir(parents=True)
+    report.write_text("<report-database><items/></report-database>")
+    selection = tmp_path / "selection.json"
+    selection.write_text('{"included": ["FAST"], "excluded": ["SLOW"]}')
+    summary = tmp_path / "summary.md"
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step_script("Create DRC badge", "private")],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "DRC_RULE_SELECTION": str(selection),
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        check=True,
+    )
+    svg = ET.parse(tmp_path / "badges/drc.svg").getroot()
+    assert svg.attrib["aria-label"] == "DRC errors: 0+"
+    assert svg.attrib["data-rule-selection"]
+    assert svg.find("{http://www.w3.org/2000/svg}path").attrib["fill"] == "#dfb317"
+    assert "selected rule subset" in summary.read_text()
 
 
 def _steps(audience: str = "private") -> dict:

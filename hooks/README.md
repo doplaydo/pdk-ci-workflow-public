@@ -20,8 +20,8 @@ Each hook is a self-contained Python script that validates some aspect of a PDK 
 | Hook ID | Source | What it checks |
 |---------|--------|---------------|
 | `check-cells-structure` | `check_cells_structure.py` | `@gf.cell` decorators on component functions, Google-style docstrings with `Args:` section, `cells/__init__.py` re-exports all cell modules |
-| `check-tech-structure` | `check_tech_structure.py` | `tech.py` defines LAYER, LAYER_STACK, LAYER_VIEWS, cross_sections (required) and routing_strategies (recommended); cross-checks with layers.yaml if present |
-| `check-pdk-object` | `check_pdk_object.py` | `Pdk()` constructor called with required kwargs (name, cells, layers, cross_sections), recommended kwargs (layer_views, layer_stack, routing_strategies), and `cells=` uses `get_cells()` |
+| `check-tech-structure` | `check_tech_structure.py` | **v2**: `tech.py` defines LAYER, LAYER_STACK, LAYER_VIEWS, cross_sections (required) and routing_strategies (recommended). **v3** (gdsfactory 10, declared with `[tool.gdsfactoryplus] generation = 3`): one module-level `TECH = gf.Technology(...)`; the v2 object names are not required, and a `TECH` bound to anything else is reported. Cross-checks with layers.yaml if present |
+| `check-pdk-object` | `check_pdk_object.py` | **v2** (the default when nothing is declared): `Pdk()` called with required kwargs (name, cells, layers, cross_sections), recommended kwargs (layer_views, layer_stack, routing_strategies), and `cells=` uses `get_cells()`. **v3**: `TECH = gf.Technology(...)` with a LayerMap `layers=`, no `Pdk()`, no `get_active_pdk()`, and no callable in a frozen policy field |
 | `check-no-raw-layers` | `check_no_raw_layers.py` | Flags `(int, int)` tuples in cell files that should use `LAYER.XXX` constants; skips tech.py, layers.py, function defaults, and class attributes |
 | `check-no-main-in-cells` | `check_no_main_in_cells.py` | Flags `if __name__ == "__main__"` blocks in cell files |
 

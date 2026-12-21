@@ -162,6 +162,149 @@ def get_pdk_subdirs(pkg_dir: Path) -> list[Path]:
     return [pkg_dir]
 
 
+# ── Kit generation: v2 `Pdk` vs v3 `TECH` ────────────────────────────
+#
+# gdsfactory 10 removed `gdsfactory.pdk.Pdk` and `get_active_pdk` without an
+# alias or deprecation path: a kit on that core declares its process data as a
+# module-level `TECH = gf.Technology(...)` and registers cells as plain
+# `@gf.cell` factories. There is no `Pdk(...)` to inspect.
+#
+# Which generation applies is **declared**, never inferred:
+#
+#     [tool.gdsfactoryplus]
+#     generation = 3
+#
+# A kit that says nothing is v2, which is every kit that exists today. Inference
+# was tried and rejected: a v2 kit misread as v3 skips the `Pdk()`, LAYER_VIEWS,
+# LAYER_STACK and cross_sections checks silently, and a check that fails open is
+# worse than no check. The v3 kits are generated from `pdk-template-v3`, which
+# declares this key, so the honesty is a template line rather than a guess.
+#
+# The AST helpers below stay: the v3 checks still need to find declarations.
+
+GENERATION_V2 = 2
+GENERATION_V3 = 3
+
+TECHNOLOGY_FACTORY_SUFFIX = "Technology"
+_GF_ROOT = "gdsfactory"
+
+
+def kit_generation() -> int:
+    """The kit's declared generation: `3` when `[tool.gdsfactoryplus] generation = 3`.
+
+    Defaults to 2. Accepts `3`, `"3"` and `"v3"`, because a declaration people
+    write by hand is worth accepting in the shapes people write it.
+    """
+    data = load_toml("pyproject.toml") or {}
+    declared = (
+        data.get("tool", {}).get("gdsfactoryplus", {}).get("generation", GENERATION_V2)
+    )
+    if isinstance(declared, int):
+        return declared
+    text = str(declared).strip().lower().lstrip("v")
+    return GENERATION_V3 if text in {"3", "v3"} else GENERATION_V2
+
+
+def package_sources(subdir: Path) -> list[Path]:
+    """The Python modules a structure hook inspects for one package or band.
+
+    `__init__.py`, every top-level `*.py`, and `pdk/*.py` when that subpackage
+    exists. Ordered, duplicate-free, existing files only.
+    """
+    candidates = [subdir / "__init__.py", *sorted(subdir.glob("*.py"))]
+    pdk_subdir = subdir / "pdk"
+    if pdk_subdir.is_dir():
+        candidates.extend(sorted(pdk_subdir.glob("*.py")))
+
+    ordered: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        if path.exists() and path not in seen:
+            seen.add(path)
+            ordered.append(path)
+    return ordered
+
+
+def is_technology_call(node: ast.expr | None) -> bool:
+    """True when `node` is a call to a `*Technology(...)` constructor.
+
+    Matches `gf.Technology(...)`, `Technology(...)`, `gdsfactory.Technology(...)`
+    and any imported alias, without resolving the import.
+    """
+    if not isinstance(node, ast.Call):
+        return False
+    name = called_name(node.func)
+    return bool(name) and name.endswith(TECHNOLOGY_FACTORY_SUFFIX)
+
+
+def called_name(func: ast.expr) -> str:
+    """The attribute or identifier a call is made on, or an empty string."""
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    name = getattr(func, "id", "")
+    return name if isinstance(name, str) else ""
+
+
+def find_technology_declarations(tree: ast.Module) -> list[ast.Call]:
+    """Module-level `TECH = <gdsfactory Technology>(...)` constructions in `tree`.
+
+    The callee has to be gdsfactory's `Technology`: a `Technology` name imported
+    from another library (the fleet has `from gfschema import Technology`) is a
+    different class with a different contract, and a kit binding `TECH` to it is
+    not a v3 kit.
+    """
+    declarations: list[ast.Call] = []
+    aliases = get_import_aliases(tree)
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+            value = node.value
+        else:
+            continue
+        if "TECH" in names and is_technology_call(value):
+            if _technology_owner(value, aliases) in ("gdsfactory", "local"):
+                declarations.append(value)  # type: ignore[arg-type]
+    return declarations
+
+
+def _technology_owner(call: ast.Call, aliases: dict[str, str]) -> str:
+    """Where the `*Technology` a call is built from comes from.
+
+    `"gdsfactory"` for `gf.Technology` / `from gdsfactory.pdk import Technology`,
+    `"local"` when nothing is imported under that name (the kit defines it), and
+    the owning module's root otherwise.
+    """
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return aliases.get(func.value.id, func.value.id).split(".")[0]
+    name = getattr(func, "id", "")
+    resolved = aliases.get(name)
+    if resolved is None:
+        return "local"
+    return resolved.split(".")[0]
+
+
+def find_tech_assignments(tree: ast.Module) -> list[ast.Assign | ast.AnnAssign]:
+    """Module-level statements binding the name `TECH` to a value."""
+    assignments: list[ast.Assign | ast.AnnAssign] = []
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(t, ast.Name) and t.id == "TECH" for t in node.targets
+            ):
+                assignments.append(node)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "TECH"
+        ):
+            assignments.append(node)
+    return assignments
+
+
 # ── Reporting ────────────────────────────────────────────────────────
 
 

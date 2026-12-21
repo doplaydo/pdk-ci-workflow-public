@@ -27,16 +27,32 @@ jobs:
 
           with open("pyproject.toml", "rb") as f:
               cfg = tomllib.load(f)
-          pdk_module = cfg.get("tool", {}).get("gdsfactoryplus", {}).get("pdk", {}).get("name", "")
+          gfp = cfg.get("tool", {}).get("gdsfactoryplus", {})
+          pdk_module = gfp.get("pdk", {}).get("name", "") or gfp.get("name", "")
           if not pdk_module:
-              print("No [tool.gdsfactoryplus.pdk] name found in pyproject.toml")
+              print("No [tool.gdsfactoryplus] name found in pyproject.toml")
               raise SystemExit(1)
 
           mod = importlib.import_module(pdk_module)
-          pdk = mod.PDK
-          pdk.activate()
-          cells = pdk.cells
-          models = getattr(pdk, "models", {}) or {}
+          if getattr(mod, "PDK", None) is not None:
+              pdk = mod.PDK
+              pdk.activate()
+              cells = set(pdk.cells)
+              models = getattr(pdk, "models", {}) or {}
+          else:
+              # v3: there is no PDK. Cells are module-level @gf.cell factories and a
+              # model names the cells it serves in its own declaration.
+              import pkgutil
+              import gdsfactory as gf
+              cells_module = importlib.import_module(f"{pdk_module}.cells")
+              for info in pkgutil.iter_modules(cells_module.__path__):
+                  importlib.import_module(f"{cells_module.__name__}.{info.name}")
+              cells = set(gf.get_cells([cells_module]))
+              models = {
+                  name.rsplit(".", 1)[-1]
+                  for declaration in gf.models()
+                  for name in (declaration.cells or ())
+              }
           default_skip = set()
           default_skip_prefixes = ("add_fiber", "die", "import_gds", "load", "mzi", "mzm", "pack", "pad", "rectangle", "ring", "spiral", "TEMPLATE", "via", "wire")
           skip = default_skip | set(cfg.get("tool", {}).get("gdsfactoryplus", {}).get("pdk", {}).get("cells_no_model_expected", []))

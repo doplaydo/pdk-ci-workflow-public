@@ -280,8 +280,11 @@ jobs:
       - name: Install dependencies
         run: |
           make install
+      # --all-extras: open-source PDKs declare gdsfactoryplus as an opt-in
+      # extra. `uv run` syncs inexactly, so the packages `make install` put
+      # in the environment stay.
       - name: Test with pytest
-        run: uv run gfp test
+        run: uv run --all-extras gfp test
       - name: Upload difftest artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -325,7 +328,10 @@ jobs:
           fi
           uv sync --no-dev
       - name: Install gdsfactoryplus
-        run: uv export --frozen --no-hashes | grep '^gdsfactoryplus' | xargs uv pip install
+        # --all-extras finds the pin when gdsfactoryplus is an opt-in extra.
+        # `-r -` keeps an environment marker on the line intact (xargs would
+        # split it into separate arguments).
+        run: uv export --frozen --no-hashes --all-extras | grep '^gdsfactoryplus' | uv pip install -r -
       - name: Test with gfp test (no dev deps)
         run: uv run --no-sync gfp test
       - name: Upload difftest artifacts
