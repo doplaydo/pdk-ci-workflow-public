@@ -36,6 +36,13 @@ Minimal wrappers — each calls the upstream reusable workflow and forwards secr
 
   More spacing can only remove violations between neighbouring cells. It also makes the layout larger, which can matter for decks with minimum-density rules or a maximum layout size, so only set it where the deck needs it. `build_cell.py --spacing` overrides it for local runs.
 
+Set `[tool.pdk-ci-workflow.drc] exclude_rules` to a list of measured slow
+rule IDs to run a subset in the all-cells workflow. The workflow resolves
+the current cloud deck catalog, checks the IDs, and uses the same selection
+for both revisions of a pull request. The report log lists the exclusions
+and the badge marks the count as a lower bound. Sample checks and other
+DRC runs use their normal rule selection.
+
 
 
 

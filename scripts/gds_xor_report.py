@@ -19,7 +19,8 @@ Three kinds of output land in ``--outdir``:
   Names longer than 200 characters are truncated and suffixed with a hash so
   long PDK cell names stay under the 255-byte filename limit.
 * ``summary.md`` / ``summary.json`` - the same numbers for a PR comment or a
-  downstream job.
+  downstream job. ``summary.json`` lists every layer; ``summary.md`` keeps the
+  largest differences only, so the PR comment stays under GitHub's size limit.
 * ``comment.md`` - ``summary.md`` plus one collapsed section per layer holding
   both images. Each image is written as ``![...](IMAGE:png/<name>.png)``; the
   caller uploads the file and rewrites ``IMAGE:<relative path>`` to the hosted
@@ -61,6 +62,14 @@ GEOMETRY_COLOR = "#444444"
 # A comment carrying every image of a large diff scrolls forever and is slow to
 # load; past this many the rest stay in the PDF and the comment says so.
 DEFAULT_MAX_IMAGES = 12
+
+# GitHub rejects a comment body over 65536 characters (HTTP 422), which fails
+# the job. A whole new foundry library is thousands of (cell, layer) rows, so
+# the markdown table keeps the largest differences and stays inside a budget
+# that leaves room for the image sections; summary.json and report.pdf keep
+# every row.
+DEFAULT_MAX_TABLE_ROWS = 100
+TABLE_CHAR_BUDGET = 40000
 
 # Marker for an image the caller still has to upload. See the module docstring.
 IMAGE_PLACEHOLDER_PREFIX = "IMAGE:"
@@ -606,7 +615,12 @@ def render_summary_pages(pdf: PdfPages, diffs: list[FileDiff]) -> None:
         plt.close(figure)
 
 
-def write_markdown(diffs: list[FileDiff], path: Path, artifact_hint: str) -> None:
+def write_markdown(
+    diffs: list[FileDiff],
+    path: Path,
+    artifact_hint: str,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
+) -> None:
     lines = ["## GDS XOR report", ""]
     rows = [
         (f.relpath, c.cell, layer) for f in diffs for c in f.cells for layer in c.layers
@@ -618,10 +632,25 @@ def write_markdown(diffs: list[FileDiff], path: Path, artifact_hint: str) -> Non
             "| file | cell | layer | added um^2 | removed um^2 | total XOR um^2 |"
         )
         lines.append("|---|---|---|---:|---:|---:|")
-        for relpath, cell, layer in rows:
+        # Like the images, the rows kept are the largest, shown in report order.
+        by_area = sorted(range(len(rows)), key=lambda i: -rows[i][2].total_um2)
+        if max_rows >= 0:
+            by_area = by_area[:max_rows]
+        keep: list[int] = []
+        used = 0
+        for i in by_area:
+            used += len(_table_row(*rows[i])) + 1
+            if used > TABLE_CHAR_BUDGET:
+                break
+            keep.append(i)
+        lines += [_table_row(*rows[i]) for i in sorted(keep)]
+        hidden = len(rows) - len(keep)
+        if hidden:
+            lines.append("")
             lines.append(
-                f"| `{relpath}` | `{cell}` | `{layer.layer}` | {layer.added_um2:.6g} "
-                f"| {layer.removed_um2:.6g} | {layer.total_um2:.6g} |"
+                f"The {len(keep)} largest of {len(rows)} differing layers are "
+                f"listed; all of them are in the artifact's `summary.json` and "
+                "`report.pdf`."
             )
         lines.append("")
         lines.append(
@@ -633,6 +662,13 @@ def write_markdown(diffs: list[FileDiff], path: Path, artifact_hint: str) -> Non
         if file_diff.note:
             lines.append(f"- `{file_diff.relpath}`: {file_diff.note}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _table_row(relpath: str, cell: str, layer: LayerDiff) -> str:
+    return (
+        f"| `{relpath}` | `{cell}` | `{layer.layer}` | {layer.added_um2:.6g} "
+        f"| {layer.removed_um2:.6g} | {layer.total_um2:.6g} |"
+    )
 
 
 def write_comment(
@@ -754,6 +790,15 @@ def main() -> int:
             "includes the old/new/xor image and a separate XOR image (-1 for all)"
         ),
     )
+    parser.add_argument(
+        "--max-table-rows",
+        type=int,
+        default=DEFAULT_MAX_TABLE_ROWS,
+        help=(
+            "How many differing layers to list in the summary.md table, largest "
+            "first (-1 for all, still bounded by GitHub's comment size limit)"
+        ),
+    )
     args = parser.parse_args()
 
     outdir = Path(args.outdir)
@@ -818,7 +863,9 @@ def main() -> int:
                 )
             )
 
-    write_markdown(diffs, outdir / "summary.md", args.artifact_name)
+    write_markdown(
+        diffs, outdir / "summary.md", args.artifact_name, args.max_table_rows
+    )
     embedded = write_comment(
         (outdir / "summary.md").read_text(encoding="utf-8"),
         images,
