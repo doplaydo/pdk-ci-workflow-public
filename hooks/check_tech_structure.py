@@ -1,4 +1,16 @@
-"""Pre-commit hook: validate PDK tech.py defines required technology objects."""
+"""Pre-commit hook: validate the kit's technology declaration.
+
+Two generations are enforced, decided per package/band directory by
+the kit's `[tool.gdsfactoryplus] generation` declaration:
+
+- **v2** (`Pdk(...)`): `tech.py` defines `LAYER`, `LAYER_STACK`, `LAYER_VIEWS`
+  and `cross_sections`; `routing_strategies` is recommended.
+- **v3** (`TECH = gf.Technology(...)`, gdsfactory 10): the technology is one
+  frozen declaration. `TECH` carries the layer map, and layer views, the layer
+  stack and cross-sections are separate declarations (`@gf.xsection`) rather
+  than fields of `tech.py`. The hook therefore requires the declaration, not
+  the v2 object names, and reports what the core would reject.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +19,31 @@ import re
 import sys
 from pathlib import Path
 
-from hooks._utils import CheckResult, find_package_dir, get_pdk_subdirs, parse_file
+from hooks._utils import (
+    CheckResult,
+    called_name,
+    find_package_dir,
+    find_tech_assignments,
+    find_technology_declarations,
+    GENERATION_V3,
+    get_pdk_subdirs,
+    is_technology_call,
+    kit_generation,
+    package_sources,
+    parse_file,
+)
 
 REQUIRED_NAMES = {"LAYER", "LAYER_STACK", "LAYER_VIEWS", "cross_sections"}
 RECOMMENDED_NAMES = {"routing_strategies"}
+
+# The v3 generation keeps the same split (layer map in layers.py, technology in
+# tech.py) but the core requires neither of these names, so they are advice.
+# There is deliberately no `cross_sections` entry for tech.py: on this core a
+# cross-section is an `@gf.xsection` declaration and the store is the registry,
+# so a kit-side dict of them is a container with nothing to enumerate.
+V3_RECOMMENDED = {
+    "layers.py": ["LAYER", "LAYER_STACK"],
+}
 
 
 def collect_defined_names(tree: ast.Module) -> dict[str, int]:
@@ -56,8 +89,69 @@ def check_tech_file(tech_path: Path, result: CheckResult) -> None:
             result.warn(f"{tech_path}: recommended definition '{name}' not found")
 
 
+def check_v3_band(subdir: Path, tech_path: Path, result: CheckResult) -> None:
+    """Validate the v3 shape of one package or band directory."""
+    declarations: list[tuple[Path, ast.Module]] = []
+    for path in package_sources(subdir):
+        tree = parse_file(path)
+        if tree is None:
+            continue
+        if find_technology_declarations(tree):
+            declarations.append((path, tree))
+
+    if not declarations:
+        result.error(
+            f"{subdir}: no module-level TECH = gf.Technology(...) declaration found"
+        )
+
+    # Trap that costs hours: the name `TECH` bound to something else (a constants
+    # object). The core reads a module-level TECH from the kit's modules and
+    # raises "TECH must be a gf.Technology". Checked in every module, because the
+    # core resolves whichever one binds it.
+    for path in package_sources(subdir):
+        tree = parse_file(path)
+        if tree is None:
+            continue
+        for node in find_tech_assignments(tree):
+            value = getattr(node, "value", None)
+            if value is None or is_technology_call(value):
+                continue
+            if isinstance(value, ast.Call):
+                bound_to = called_name(value.func) or "a call"
+            elif isinstance(value, ast.Name):
+                bound_to = value.id
+            else:
+                bound_to = type(value).__name__
+            result.error(
+                f"{path}:{node.lineno} TECH is bound to {bound_to}, which "
+                f"the core rejects (\"TECH must be a gf.Technology\"). Name "
+                f"constants something else and declare TECH = gf.Technology(...)"
+            )
+
+    # `tech.py` is the declaration site by convention; every v3 kit ships one.
+    if not tech_path.exists():
+        result.error(f"{subdir}: tech.py not found")
+    elif parse_file(tech_path) is None:
+        result.error(f"{tech_path}: could not parse (syntax error)")
+
+    # Convention, not a core requirement: warn when the split is unidiomatic.
+    for filename, names in V3_RECOMMENDED.items():
+        path = subdir / filename
+        if not path.exists():
+            continue
+        tree = parse_file(path)
+        if tree is None:
+            continue
+        defined = collect_defined_names(tree)
+        for name in names:
+            if name not in defined:
+                result.warn(f"{path}: recommended definition '{name}' not found")
+
+    check_layers_consistency(subdir, result)
+
+
 def check_layers_consistency(pkg_dir: Path, result: CheckResult) -> None:
-    """Cross-check layers.yaml with LAYER class if both exist."""
+    """Cross-check layers.yaml with the layer map declared in code."""
     yaml_path = None
     for candidate in [pkg_dir / "layers.yaml", pkg_dir / "layers.yml"]:
         if candidate.exists():
@@ -75,7 +169,7 @@ def check_layers_consistency(pkg_dir: Path, result: CheckResult) -> None:
         if m:
             yaml_layers.add(m.group(1))
 
-    # Parse LAYER class from layers.py or tech.py
+    # Parse the layer names from layers.py or tech.py
     code_layers: set[str] = set()
     for src_name in ["layers.py", "tech.py"]:
         src_path = pkg_dir / src_name
@@ -95,6 +189,8 @@ def check_layers_consistency(pkg_dir: Path, result: CheckResult) -> None:
                         for t in item.targets:
                             if isinstance(t, ast.Name):
                                 code_layers.add(t.id)
+        if not code_layers:
+            code_layers = _layer_map_names(tree)
 
     if not code_layers:
         return
@@ -114,6 +210,31 @@ def check_layers_consistency(pkg_dir: Path, result: CheckResult) -> None:
         )
 
 
+def _layer_map_names(tree: ast.Module) -> set[str]:
+    """Layer names of the module-level `LAYER = <LayerMap>(...)` binding.
+
+    The v3 generation builds the map by construction (as in
+    `LAYER = LayerMap(__name__, WG_COR=(37, 4))`, positional module name first)
+    rather than as a class, so the yaml cross-check reads its keyword names.
+    Only the `LAYER` binding counts: a helper or a second `LayerMap(...)` call
+    elsewhere in the module is not the kit's layer map.
+    """
+    names: set[str] = set()
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+            value = node.value
+        else:
+            continue
+        if "LAYER" in targets and isinstance(value, ast.Call):
+            if called_name(value.func).endswith("LayerMap"):
+                names |= {kw.arg for kw in value.keywords if kw.arg is not None}
+    return names
+
+
 def main() -> int:
     result = CheckResult("check-tech-structure")
 
@@ -123,9 +244,13 @@ def main() -> int:
         return result.report()
 
     subdirs = get_pdk_subdirs(pkg_dir)
+    generation = kit_generation()
 
     for subdir in subdirs:
         tech_path = subdir / "tech.py"
+        if generation == GENERATION_V3:
+            check_v3_band(subdir, tech_path, result)
+            continue
         if not tech_path.exists():
             result.error(f"{subdir}: tech.py not found")
             continue

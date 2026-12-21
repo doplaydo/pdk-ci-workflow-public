@@ -55,7 +55,7 @@ jobs:
         env:
           SCRIPT_REF: ${{ inputs.script_ref }}
         run: |
-          for script in build_cell.py drc_project.py drc_delta.py; do
+          for script in build_cell.py drc_project.py drc_rules.py drc_delta.py; do
             curl -fsSL "https://raw.githubusercontent.com/doplaydo/pdk-ci-workflow-public/$SCRIPT_REF/scripts/$script" \
               -o "$script"
           done
@@ -79,20 +79,28 @@ jobs:
           slug=${out%%$'\t'*}
           process=""
           if [[ "$out" == *$'\t'* ]]; then process=${out#*$'\t'}; fi
+          selection="$RUNNER_TEMP/all-cells-drc-selection.json"
+          uv run python drc_rules.py prepare "$slug" "$process" "$selection"
           echo "slug=$slug" >> "$GITHUB_OUTPUT"
           echo "process=$process" >> "$GITHUB_OUTPUT"
+          if [ -s "$selection" ]; then echo "selection=$selection" >> "$GITHUB_OUTPUT"; fi
       - name: Run DRC
         shell: bash
         env:
           DRC_PROJECT: ${{ steps.drc-project.outputs.slug }}
           DRC_PROCESS: ${{ steps.drc-project.outputs.process }}
+          DRC_RULE_SELECTION: ${{ steps.drc-project.outputs.selection }}
         run: |
           mkdir -p build/lyrdb
-          project=()
-          if [ -n "$DRC_PROJECT" ]; then project=(--project "$DRC_PROJECT"); fi
-          if [ -n "$DRC_PROCESS" ]; then project+=(--process "$DRC_PROCESS"); fi
+          command=(gfp check drc build/gds/all_cells.gds --outpath build/lyrdb/all_cells.lyrdb)
+          if [ -n "${DRC_PROJECT:-}" ]; then command+=(--project "$DRC_PROJECT"); fi
+          if [ -n "${DRC_PROCESS:-}" ]; then command+=(--process "$DRC_PROCESS"); fi
+          if [ -n "${DRC_RULE_SELECTION:-}" ]; then
+            command=(python drc_rules.py run "$DRC_PROJECT" "${DRC_PROCESS:-}"
+              "$DRC_RULE_SELECTION" build/gds/all_cells.gds build/lyrdb/all_cells.lyrdb)
+          fi
           set +e
-          uv run gfp check drc build/gds/all_cells.gds "${project[@]}" --outpath build/lyrdb/all_cells.lyrdb 2>&1 | tee build/drc.log
+          uv run "${command[@]}" 2>&1 | tee build/drc.log
           statuses=("${PIPESTATUS[@]}")
           set -e
           if [ "${statuses[0]}" -ne 0 ]; then
@@ -127,8 +135,9 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DRC_PROJECT: ${{ steps.drc-project.outputs.slug }}
-          # The base runs with the head's process, so the delta compares one flavour.
+          # Both revisions use the same process and rule selection.
           DRC_PROCESS: ${{ steps.drc-project.outputs.process }}
+          DRC_RULE_SELECTION: ${{ steps.drc-project.outputs.selection }}
         run: |
           set -euo pipefail
           head_dir="$RUNNER_TEMP/drc-head"
@@ -183,11 +192,14 @@ jobs:
             # shellcheck disable=SC2086
             uv run python build_cell.py all_cells $skip_args || return 1
             mkdir -p build/lyrdb
-            project=()
-            if [ -n "${DRC_PROJECT:-}" ]; then project=(--project "$DRC_PROJECT"); fi
-            if [ -n "${DRC_PROCESS:-}" ]; then project+=(--process "$DRC_PROCESS"); fi
-            uv run gfp check drc build/gds/all_cells.gds "${project[@]}" \
-              --outpath build/lyrdb/all_cells.lyrdb 2>&1 | tee build/drc.log
+            command=(gfp check drc build/gds/all_cells.gds --outpath build/lyrdb/all_cells.lyrdb)
+            if [ -n "${DRC_PROJECT:-}" ]; then command+=(--project "$DRC_PROJECT"); fi
+            if [ -n "${DRC_PROCESS:-}" ]; then command+=(--process "$DRC_PROCESS"); fi
+            if [ -n "${DRC_RULE_SELECTION:-}" ]; then
+              command=(python drc_rules.py run "$DRC_PROJECT" "${DRC_PROCESS:-}"
+                "$DRC_RULE_SELECTION" build/gds/all_cells.gds build/lyrdb/all_cells.lyrdb)
+            fi
+            uv run "${command[@]}" 2>&1 | tee build/drc.log
             drc_status=${PIPESTATUS[0]}
             mkdir -p "$base_dir"
             cp build/lyrdb/all_cells.lyrdb "$base_dir/" 2>/dev/null || true
@@ -235,6 +247,14 @@ jobs:
             --base-gds build/drc-compare/all_cells_base.gds \
             --head-gds build/gds/all_cells.gds \
             --out build/drc-compare/drc-delta.md
+          if [ -n "${DRC_RULE_SELECTION:-}" ]; then
+            {
+              head -n 1 build/drc-compare/drc-delta.md
+              printf '\nBoth revisions use the same DRC rule subset. See the DRC report logs for the exclusions.\n'
+              tail -n +2 build/drc-compare/drc-delta.md
+            } > "$base_dir/drc-delta.md"
+            mv "$base_dir/drc-delta.md" build/drc-compare/drc-delta.md
+          fi
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             cat build/drc-compare/drc-delta.md >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -261,6 +281,7 @@ jobs:
         # "unavailable" badge would replace the last real count.
         if: ${{ !cancelled() }}
         env:
+          DRC_RULE_SELECTION: ${{ steps.drc-project.outputs.selection }}
           # The DRC service stops listing a rule's markers at its per-rule cap
           # (drcgen DEFAULT_MAX_ERRORS = 1000, which emits 999). A rule at the
           # cap may have more, so the count is a lower bound: "N+".
@@ -268,12 +289,19 @@ jobs:
         run: |
           python3 - <<'PY'
           import collections
+          import hashlib
           import os
           from pathlib import Path
           import xml.etree.ElementTree as ET
 
           value = "unavailable"
           color = "#9f9f9f"
+          label = "DRC errors"
+          scope = ""
+          if selection := os.environ.get("DRC_RULE_SELECTION"):
+              digest = hashlib.sha256(Path(selection).read_bytes()).hexdigest()
+              scope = f' data-rule-selection="{digest}"'
+              label = "DRC subset"
           capped = []
           try:
               report = ET.parse("build/lyrdb/all_cells.lyrdb").getroot()
@@ -289,8 +317,8 @@ jobs:
               capped = sorted(
                   rule for rule, n in per_rule.items() if rule and cap and n >= cap
               )
-              value = f"{count}+" if capped else str(count)
-              color = "#4c1" if count == 0 else "#e05d44"
+              value = f"{count}+" if capped or scope else str(count)
+              color = "#e05d44" if count else "#dfb317" if scope else "#4c1"
           except (OSError, ET.ParseError, ValueError):
               print("::error::DRC report is missing or invalid; no violation count is available.")
 
@@ -298,11 +326,11 @@ jobs:
           value_width = max(34, len(value) * 7 + 12)
           width = label_width + value_width
           value_x = label_width + value_width / 2
-          svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20" role="img" aria-label="DRC errors: {value}">
+          svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20" role="img" aria-label="DRC errors: {value}"{scope}>
             <rect width="{width}" height="20" rx="3" fill="#555"/>
             <path d="M{label_width} 0h{value_width}v20H{label_width}z" fill="{color}"/>
             <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
-              <text x="40" y="14">DRC errors</text>
+              <text x="40" y="14">{label}</text>
               <text x="{value_x}" y="14">{value}</text>
             </g>
           </svg>'''
@@ -310,6 +338,8 @@ jobs:
           Path("badges/drc.svg").write_text(svg, encoding="utf-8")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(f"### DRC\n\nViolation count: **{value}**.\n")
+              if scope:
+                  summary.write("\nThis count covers the selected rule subset.\n")
               if capped:
                   rules = ", ".join(f"`{rule}`" for rule in capped)
                   summary.write(
@@ -377,29 +407,34 @@ jobs:
           import sys
           from pathlib import Path
 
-          def badge_value(path):
+          def badge_result(path):
               try:
                   text = Path(path).read_text(encoding="utf-8")
               except OSError:
-                  return None
+                  return "unavailable", None
               match = re.search(r'aria-label="DRC errors: ([^"]*)"', text)
-              return match.group(1) if match else None
+              scope = re.search(r'data-rule-selection="([0-9a-f]+)"', text)
+              value = match.group(1) if match else "unavailable"
+              return value, scope.group(1) if scope else None
 
           def number(value):
               match = re.fullmatch(r"(\d+)\+?", value or "")
               return int(match.group(1)) if match else None
 
-          branch = badge_value("badges/drc.svg") or "unavailable"
-          main = badge_value(sys.argv[1]) or "unavailable"
+          branch, branch_scope = badge_result("badges/drc.svg")
+          main, main_scope = badge_result(sys.argv[1])
           line = (
               f"Branch `{os.environ['BRANCH']}`: **{branch}**; "
               f"`{os.environ['DEFAULT_BRANCH']}` badge: **{main}**"
           )
           b, m = number(branch), number(main)
-          if b is not None and m is not None:
+          if branch_scope != main_scope:
+              line += " (different rule selections)"
+          elif b is not None and m is not None:
               line += f" ({b - m:+d})"
               if branch.endswith("+") or main.endswith("+"):
-                  line += ", capped counts: the difference is approximate"
+                  line += (", lower-bound counts" if branch_scope
+                           else ", capped counts: the difference is approximate")
           line += (
               ". The badge is published only from the default branch; "
               "open a pull request for the per-rule comparison."

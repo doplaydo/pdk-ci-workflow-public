@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -201,3 +203,89 @@ def test_canonical_caller_preserves_repository_enforcement_option():
     assert job["uses"] == expected_uses
 
 
+
+
+class TestModelCoverageV3:
+    """The coverage job must measure a v3 kit (no PDK) as well as a v2 one."""
+
+    def _kit(self, tmp_path: Path) -> Path:
+        pkg = tmp_path / "kap"
+        (pkg / "cells").mkdir(parents=True)
+        (pkg / "models").mkdir()
+        (pkg / "__init__.py").write_text(
+            "from kap import cells, models\nfrom kap.tech import TECH\n"
+        )
+        (pkg / "tech.py").write_text(
+            textwrap.dedent("""\
+                import gdsfactory as gf
+                from gdsfactory.technology import LayerMap
+
+                LAYER = LayerMap(__name__, WG=(1, 0))
+                TECH = gf.Technology(name="kap", layers=LAYER)
+                """)
+        )
+        (pkg / "cells" / "__init__.py").write_text("from .wg import wg\n__all__ = ['wg']\n")
+        (pkg / "cells" / "wg.py").write_text(
+            textwrap.dedent('''\
+                import gdsfactory as gf
+
+
+                @gf.cell
+                def wg(length: float = 10.0) -> gf.Component:
+                    """A waveguide.
+
+                    Args:
+                        length: length in um.
+                    """
+                    c = gf.Component()
+                    c.add_polygon(
+                        [(0, 0), (length, 0), (length, 0.5), (0, 0.5)], layer=(1, 0)
+                    )
+                    return c
+                ''')
+        )
+        (pkg / "models" / "__init__.py").write_text(
+            textwrap.dedent("""\
+                import gdsfactory as gf
+                import sax
+                import sax.models as sm
+
+
+                @gf.model(engine="sax", cells=["kap.cells.wg.wg"])
+                def wg_model(*, wl: float = 1.55) -> sax.SDict:
+                    return {("o1", "o2"): sm.straight(wl=wl, length=10.0, loss_dB_cm=0.0)}
+                """)
+        )
+        (tmp_path / "pyproject.toml").write_text(
+            textwrap.dedent('''\
+                [project]
+                name = "kap"
+                version = "0.1.0"
+
+                [tool.gdsfactoryplus]
+                generation = 3
+                name = "kap"
+                ''')
+        )
+        return tmp_path
+
+    # Skips in this repo's own CI, which does not install gdsfactory (the hooks
+    # are AST-only). Run it with a core present:
+    #   PYTHONPATH=. python -m pytest tests/test_model_metadata_cli.py -k CoverageV3
+    @pytest.mark.skipif(
+        importlib.util.find_spec("gdsfactory") is None
+        or not importlib.util.find_spec("gdsfactory").origin,
+        reason="gdsfactory is not installed in the hook test environment",
+    )
+    def test_v3_kit_is_measured_without_a_pdk(self, tmp_path: Path) -> None:
+        kit = self._kit(tmp_path)
+        summary = tmp_path / "summary.md"
+        script = Path("/tmp/coverage_step.py")
+        env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "PYTHONPATH": str(kit)}
+        result = subprocess.run(
+            [sys.executable, str(script)], cwd=kit, env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        text = summary.read_text()
+        assert "Cells (relevant) | 1" in text
+        assert "Cells with model | 1" in text
