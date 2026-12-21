@@ -52,8 +52,9 @@
   always_run: true
   pass_filenames: false
   description: >
-    Checks that tech.py defines LAYER, LAYER_STACK, LAYER_VIEWS, and
-    cross_sections. Optionally cross-checks with layers.yaml.
+    v2 kits: tech.py defines LAYER, LAYER_STACK, LAYER_VIEWS, and
+    cross_sections. v3 kits (gdsfactory 10): one module-level
+    TECH = gf.Technology(...). Optionally cross-checks with layers.yaml.
 
 - id: check-pdk-object
   name: Validate Pdk() constructor
@@ -62,8 +63,9 @@
   always_run: true
   pass_filenames: false
   description: >
-    Checks that Pdk() is constructed with required keyword arguments
-    (name, cells, layers, cross_sections) and uses get_cells().
+    v2 kits: Pdk() is constructed with required keyword arguments
+    (name, cells, layers, cross_sections) and uses get_cells(). v3 kits:
+    TECH = gf.Technology(...) with a LayerMap layers=, and no Pdk().
 
 - id: check-test-structure
   name: Validate test directory structure

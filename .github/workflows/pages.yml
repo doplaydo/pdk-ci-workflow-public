@@ -39,6 +39,30 @@ jobs:
       - name: Install dependencies
         run: |
           make dev
+      # Zensical renders LaTeX through pymdownx.arithmatex by default but
+      # never loads MathJax, so math shows as raw \( ... \) text. Add
+      # MathJax to the zensical config unless the PDK already loads it.
+      - name: Enable MathJax in docs
+        shell: python
+        run: |
+          import re
+          import tomllib
+          from pathlib import Path
+
+          mathjax = '{ path = "https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js", async = true }'
+          for cfg in (Path("docs/zensical.toml"), Path("zensical.toml")):
+              if not cfg.is_file():
+                  continue
+              text = cfg.read_text()
+              if "mathjax" in text.lower():
+                  break
+              if "extra_javascript" in tomllib.loads(text).get("project", {}):
+                  text = re.sub(r"^extra_javascript\s*=\s*\[", lambda m: f"{m.group(0)}\n  {mathjax},", text, count=1, flags=re.M)
+              else:
+                  text = re.sub(r"^\[project\][ \t]*$", lambda m: f"{m.group(0)}\nextra_javascript = [{mathjax}]", text, count=1, flags=re.M)
+              cfg.write_text(text)
+              print(f"MathJax enabled in {cfg}")
+              break
       - name: make docs
         run: |
           make docs

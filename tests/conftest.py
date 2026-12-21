@@ -19,8 +19,11 @@ import pytest
 # Path to the example PDK repository layout shipped alongside the tests.
 EXAMPLES_DIR = Path(__file__).parent / "examples"
 
+# Path to the v3-generation example kit (TECH = gf.Technology, no Pdk).
+EXAMPLES_V3_DIR = Path(__file__).parent / "examples_v3"
+
 # Prevent pytest from collecting test files inside the examples directory.
-collect_ignore_glob = ["examples/**"]
+collect_ignore_glob = ["examples/**", "examples_v3/**"]
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────
@@ -36,5 +39,18 @@ def pdk_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     # Copy the entire example tree into the temporary directory.
     shutil.copytree(EXAMPLES_DIR, tmp_path, dirs_exist_ok=True)
+
+    return tmp_path
+
+
+@pytest.fixture()
+def pdk_root_v3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Scaffold a minimal v3-generation kit (TECH, no Pdk) and chdir into it.
+
+    Returns the tmp_path (== new CWD) so tests can mutate the tree.
+    """
+    monkeypatch.chdir(tmp_path)
+
+    shutil.copytree(EXAMPLES_V3_DIR, tmp_path, dirs_exist_ok=True)
 
     return tmp_path

@@ -286,8 +286,8 @@ See [`hooks/README.md`](hooks/README.md) for detailed documentation.
 | Hook ID | What it checks |
 |---------|---------------|
 | `check-cells-structure` | `@gf.cell` decorators on component functions, Google-style docstrings with Args, `cells/__init__.py` re-exports |
-| `check-tech-structure` | `tech.py` defines LAYER, LAYER_STACK, LAYER_VIEWS, cross_sections; optional layers.yaml cross-check |
-| `check-pdk-object` | `Pdk()` constructor has required kwargs (name, cells, layers, cross_sections), uses `get_cells()` |
+| `check-tech-structure` | `tech.py` defines LAYER, LAYER_STACK, LAYER_VIEWS, cross_sections; a v3 kit (gdsfactory 10, declaring `[tool.gdsfactoryplus] generation = 3`) instead declares one `TECH = gf.Technology(...)`; optional layers.yaml cross-check |
+| `check-pdk-object` | `Pdk()` constructor has required kwargs (name, cells, layers, cross_sections) and uses `get_cells()`; a v3 kit declares `TECH` with a LayerMap `layers=` and no `Pdk()`; a kit that declares nothing is v2 |
 | `check-no-raw-layers` | Flags `(int, int)` tuples in cell files that should use `LAYER.XXX` constants |
 | `check-no-main-in-cells` | Flags `if __name__ == "__main__"` blocks in cell files |
 
